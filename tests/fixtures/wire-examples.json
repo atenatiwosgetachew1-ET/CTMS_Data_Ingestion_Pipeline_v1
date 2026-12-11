@@ -1,0 +1,37 @@
+[
+  {
+    "topic": "ctms.master.account",
+    "key": "B01|A-001",
+    "value": {"bank_id":"B01","account_number":"A-001","acct_name":"Synthetic Account","account_open_date":"15/03/2019","account_balance":48250.75}
+  },
+  {
+    "topic": "ctms.master.customer_individual",
+    "key": "B01|C-001",
+    "value": {"bank_id":"B01","customer_id":"C-001","full_name":"Synthetic Person","income":2500}
+  },
+  {
+    "topic": "ctms.master.customer_corporate",
+    "key": "B01|Co-001",
+    "value": {"bank_id":"B01","customer_id":"Co-001","commercial_name":"Synthetic Company","annual_sales":8000}
+  },
+  {
+    "topic": "ctms.fact.transactions",
+    "key": "B01|T-001",
+    "value": {"bank_id":"B01","transaction_id":"T-001","transaction_date_time":"2026-11-01T14:22:05+03:00","transaction_amount":12500.0}
+  },
+  {
+    "topic": "ctms.fact.features",
+    "key": "B01|T-001",
+    "value": {"bank_id":"B01","transaction_id":"T-001","transaction_date_time":"2026-11-01T14:22:05+03:00","risk_score":17.5}
+  },
+  {
+    "topic": "ctms.fact.related_parties",
+    "key": "B01|A-001|RP-001",
+    "value": {"bank_id":"B01","account_number":"A-001","related_party_id":"RP-001","roles_description":"signatory"}
+  },
+  {
+    "topic": "ctms.master.account",
+    "key": "B01|A-001",
+    "value": {"bank_id":"B01","account_number":"A-001","account_status":"dormant","account_balance":0}
+  }
+]

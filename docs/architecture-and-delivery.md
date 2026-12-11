@@ -2,7 +2,7 @@
 
 **Decision, 11 December 2026.** This VM serves the production LinkX platform. Use it for repository work and lightweight static checks. Prove the producer with synthetic data on an isolated runner. Consider a bounded CTMS worker here only after measuring representative LinkX demand, including heavy graph queries and scheduled jobs, and agreeing CPU, memory, disk and latency limits with the owner. Stop the worker if LinkX exceeds its agreed limits. Give even the first worker the same three external interfaces that later workers will use — a PostgreSQL connection, a durable staging URI and Kafka bootstrap configuration. Adding capacity then means starting another copy of the worker image. The shared services and twice-daily consumers must independently sustain the aggregate rate.
 
-The [producer design, revision 2](../CTMS_Producer_Design_Guide.pdf) defines the data path, ordering rules, resource estimates and acceptance criteria. The [AI development guide](../CTMS_AI_Model_Development_Guide.md) defines the implementation and review workflow. The referenced November 12 producer contract is a separate required input. Obtain its approved revision before generating field specifications.
+The [producer design, revision 2](../CTMS_Producer_Design_Guide.pdf) defines the data path, ordering rules, resource estimates and acceptance criteria. The [AI development guide](../CTMS_AI_Model_Development_Guide.md) defines the implementation and review workflow. The supplied November 12 producer contract is the wire specification. Its sections 3, 4 and 9 supply the ordered keys, required fields and field types in the [generated catalog](../spec/topics.json).
 
 ## Starting envelope
 
