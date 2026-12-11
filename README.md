@@ -4,7 +4,7 @@ The producer will deliver bank submissions from the gateway to six existing CTMS
 
 ## Local development
 
-On the shared LinkX production VM, start with [agent instructions](AGENTS.md) and the [Phase 0 handoff](docs/handoff.md).
+On the shared LinkX production VM, start with [agent instructions](AGENTS.md) and the [session handoff](docs/handoff.md).
 
 On an isolated development machine with Docker Engine and Compose v2 supporting `up --wait`, run `bash scripts/check-dev.sh --isolated-dev`. This starts a disposable single-broker Kafka environment, creates the six development topics and checks PostgreSQL. Host clients use Kafka at `127.0.0.1:19092` and PostgreSQL at `127.0.0.1:15432`. Use synthetic fixtures. Run `docker compose stop` to release memory after development.
 
@@ -20,6 +20,19 @@ Construct `TopicEncoder` from a topic's generated spec, the expected submission 
 
 On a dedicated development host, start the disposable topics with `bash scripts/check-dev.sh --isolated-dev`, then run `python3 -m benchmarks.phase1 --isolated-dev`. The default trial generates and sends one million synthetic messages across 35 banks and six topics. It reports acknowledged throughput, worker CPU seconds, peak RSS and average value size. The GitHub Foundation job runs this trial on its hosted runner. If throughput is below the guide's 15,000/s planning target, profile generation, Polars projection, row conversion and broker delivery separately, then move the dominant conversion into column expressions and repeat on the same runner class.
 
+## Phase 2 synthetic hand-off
+
+With the isolated Compose stack running, exercise the checked-in gateway event:
+
+```bash
+python3 -m ctms_producer.pipeline.demo --isolated-dev tests/fixtures/partner/gateway-event.json
+python3 -m unittest discover -s tests/integration -v
+```
+
+The demo registers B01's first submission for a topic, checks the staged bytes and row counts, and claims it in PostgreSQL before delivery. Repeating the demo returns the existing state. Quarantined rows retain the chunk and line pointer. Features use timestamps from previously committed Transactions. Each synthetic chunk must fit in worker memory. The Phase 2 schema admits one submission per bank/topic. Phase 3 adds version ordering, leases and operator recovery. A failed or interrupted send leaves the submission parked or producing for review, since some messages may already have reached Kafka.
+
+The integration suite creates a fresh database schema per case and reads the Kafka offsets written during its run. Run it against a dedicated, idle development stack. It checks six topics, exact key/value order per key, duplicate events, invalid input and delivery failure. The consumer report fixture supplies the expected distinct-key count for the transaction feed. Partner test-table verification remains a pilot gate.
+
 ## GitHub workflow
 
-Work on a feature branch, run the development check, and open a pull request to main. The Foundation workflow runs the same smoke check on a GitHub runner. Attach the relevant phase gate evidence and obtain human review before merge. The worker, planner and consumer reconciliation are planned components.
+Work on a feature branch, run the development check, and open a pull request to main. The Foundation workflow runs the same smoke check on a GitHub runner. Attach the relevant phase gate evidence and obtain human review before merge.

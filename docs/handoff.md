@@ -1,8 +1,12 @@
-# Session handoff · Phase 1 complete
+# Session handoff · Phase 2
 
-**Phase 1 model assignment.** GPT-6.2 Astra with High reasoning for validation, mapping, serialization and keys. GPT-6.2 Sol with High reasoning for test implementation. See the [model roadmap](../CTMS_AI_Model_Development_Guide.md).
+**Phase 2 model assignment.** GPT-6.2 Astra with High reasoning for the synthetic bank end-to-end path. See the [model roadmap](../CTMS_AI_Model_Development_Guide.md).
 
-**Next phase.** Phase 2, one synthetic bank end to end. The model roadmap assigns GPT-6.2 Astra with High reasoning. Start with the existing synthetic gateway event, verify its manifest and chunk checksums, and register the submission idempotently in PostgreSQL before running the worker through the test broker.
+**Current task.** Verify the hosted Foundation step “Verify Phase 2 synthetic hand-off against PostgreSQL and Kafka” on the Phase 2 commit. Record the run URL and result before closing the producer milestone. Real consumer test-table evidence remains outstanding for pilot.
+
+**Phase 2 implementation.** The planner records immutable descriptors, event identities and ordered chunks atomically. The worker verifies staged input again before sending, writes quarantine pointers and field diagnostics, and commits only after callback and input counts agree. The demo processes synthetic B01 using loopback Compose endpoints. The hosted integration suite checks all six topics plus duplicate notification, checksum corruption, invalid-row and failed-delivery scenarios.
+
+**Phase 2 local evidence.** Fourteen offline tests passed with `python3 -m unittest discover -s tests -v`. `python3 scripts/generate-spec.py --check` and Python compilation passed. Dependencies were loaded in /tmp. Integration tests require the isolated runner.
 
 **Phase 1 benchmark.** The hosted job for commit `b324dcc` passed the contract tests and acknowledged all 1,000,000 messages. The owner supplied the following job summary. [Foundation run 48780402097](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/48780402097)
 

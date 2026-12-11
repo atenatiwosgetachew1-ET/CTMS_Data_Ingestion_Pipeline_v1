@@ -1,0 +1,41 @@
+CREATE TABLE IF NOT EXISTS submissions (
+    id text PRIMARY KEY,
+    bank text NOT NULL,
+    topic text NOT NULL,
+    business_date date NOT NULL,
+    descriptor jsonb NOT NULL,
+    state text NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending','producing','committed','parked')),
+    acknowledged bigint NOT NULL DEFAULT 0,
+    rejected bigint NOT NULL DEFAULT 0,
+    field_issues jsonb NOT NULL DEFAULT '{}',
+    failure text,
+    UNIQUE (bank, topic)
+);
+CREATE TABLE IF NOT EXISTS gateway_events (
+    id text PRIMARY KEY,
+    submission_id text NOT NULL REFERENCES submissions(id)
+);
+CREATE TABLE IF NOT EXISTS chunks (
+    submission_id text NOT NULL REFERENCES submissions(id),
+    ordinal integer NOT NULL,
+    uri text NOT NULL,
+    sha256 text NOT NULL,
+    expected_rows integer NOT NULL,
+    PRIMARY KEY (submission_id, ordinal)
+);
+CREATE TABLE IF NOT EXISTS quarantine (
+    submission_id text NOT NULL,
+    ordinal integer NOT NULL,
+    line_number integer NOT NULL,
+    reason text NOT NULL,
+    field_name text,
+    PRIMARY KEY (submission_id, ordinal, line_number),
+    FOREIGN KEY (submission_id, ordinal) REFERENCES chunks(submission_id, ordinal)
+);
+CREATE TABLE IF NOT EXISTS transaction_dates (
+    bank text NOT NULL,
+    transaction_id text NOT NULL,
+    stamp text NOT NULL,
+    PRIMARY KEY (bank, transaction_id)
+);
