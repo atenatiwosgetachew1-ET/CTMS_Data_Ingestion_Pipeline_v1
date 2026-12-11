@@ -105,3 +105,32 @@ CREATE TABLE IF NOT EXISTS lane_control_events (
     reason text,
     FOREIGN KEY (bank, topic) REFERENCES delivery_lanes
 );
+
+-- NULL also identifies older producing submissions without chunk-level evidence.
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS active_chunk integer;
+CREATE TABLE IF NOT EXISTS chunk_receipts (
+    submission_id text NOT NULL,
+    ordinal integer NOT NULL,
+    attempt uuid NOT NULL,
+    acknowledged bigint NOT NULL,
+    rejected bigint NOT NULL,
+    finished_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (submission_id, ordinal),
+    FOREIGN KEY (submission_id, ordinal) REFERENCES chunks
+);
+-- Feature workers may see transaction references only after the whole submission commits.
+CREATE TABLE IF NOT EXISTS staged_transaction_dates (
+    submission_id text NOT NULL REFERENCES submissions,
+    transaction_id text NOT NULL,
+    stamp text NOT NULL,
+    PRIMARY KEY (submission_id, transaction_id)
+);
+CREATE TABLE IF NOT EXISTS chunk_recoveries (
+    attempt uuid PRIMARY KEY,
+    submission_id text NOT NULL,
+    ordinal integer NOT NULL,
+    evidence text NOT NULL,
+    database_actor text NOT NULL DEFAULT current_user,
+    recovered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (submission_id, ordinal) REFERENCES chunks
+);

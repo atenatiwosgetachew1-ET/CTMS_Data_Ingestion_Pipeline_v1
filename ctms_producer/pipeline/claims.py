@@ -1,6 +1,7 @@
 """Reserve the next eligible submission using PostgreSQL time and row locks."""
 from dataclasses import dataclass
 from uuid import UUID, uuid4
+from psycopg.pq import TransactionStatus
 
 
 @dataclass(frozen=True)
@@ -41,10 +42,14 @@ def reserve(conn, submission_id=None, *, seconds=60):
 
 def begin_delivery(conn, reservation):
     """Irreversible hand-off to a sender. Expiry alone cannot retire that sender."""
-    if not conn.autocommit:
+    if not conn.autocommit or conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery ownership must commit before sending")
     return conn.execute("""
-        UPDATE submissions SET state='producing', reserved_until=NULL, delivery_started_at=clock_timestamp()
+        UPDATE submissions s SET state='producing', reserved_until=NULL,
+            delivery_started_at=coalesce(delivery_started_at, clock_timestamp()),
+            active_chunk=(SELECT min(c.ordinal) FROM chunks c
+                          LEFT JOIN chunk_receipts r USING (submission_id,ordinal)
+                          WHERE c.submission_id=s.id AND r.attempt IS NULL)
         WHERE id=%s AND attempt=%s AND state='pending' AND reserved_until > clock_timestamp()
         RETURNING bank,topic,business_date,descriptor
         """, (reservation.submission_id, reservation.attempt)).fetchone()

@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 from confluent_kafka import Consumer, TopicPartition
@@ -18,8 +19,9 @@ from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.controls import lane_status, set_paused
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.feeds import daily_report, schedule_day
-from ctms_producer.pipeline.planner import ROOT, TOPICS, register
+from ctms_producer.pipeline.planner import ROOT, TOPICS, checked_rows, register
 from ctms_producer.pipeline.reconciliation import import_report, window_time
+from ctms_producer.pipeline.recovery import release_unsent
 from ctms_producer.pipeline.worker import process, process_reserved
 
 
@@ -268,14 +270,7 @@ class PhaseTwoTest(unittest.TestCase):
                 self.assertEqual(row["last_report_version"], 2 if identity == corrected else 1)
                 self.assertEqual(row["last_report_status"], "mismatch" if identity == mismatch else "matched")
 
-    def test_consumer_run_import_and_window_evidence(self):
-        report = json.loads((self.root / "consumer-report.json").read_text())
-        feed, = report["feeds"]
-        start, end = window_time(report["window_start"]), window_time(report["window_end"])
-        day = date.fromisoformat(feed["business_date"])
-        schedule_day(self.db, day, end)
-
-        # Split the fixture's repeated key across two chunks and submit it again in v2.
+    def split_transaction_event(self):
         lines = (self.root / "transactions.jsonl").read_bytes().splitlines(keepends=True)
         chunks = []
         for i, line in enumerate(lines):
@@ -284,7 +279,15 @@ class PhaseTwoTest(unittest.TestCase):
             chunks.append(dict(uri=uri, expected_rows=1, checksum_sha256=sha256(line).hexdigest()))
         manifest = json.dumps({"chunks": chunks}).encode()
         (self.root / "split.manifest").write_bytes(manifest)
-        event = {**self.event, "manifest_uri": "split.manifest", "checksum_sha256": sha256(manifest).hexdigest()}
+        return {**self.event, "manifest_uri": "split.manifest", "checksum_sha256": sha256(manifest).hexdigest()}
+
+    def test_consumer_run_import_and_window_evidence(self):
+        report = json.loads((self.root / "consumer-report.json").read_text())
+        feed, = report["feeds"]
+        start, end = window_time(report["window_start"]), window_time(report["window_end"])
+        day = date.fromisoformat(feed["business_date"])
+        schedule_day(self.db, day, end)
+        event = self.split_transaction_event()
         producer = new_producer()
         for version in (1, 2, 3):
             sid = register(self.db, self.root, {**event, "submission_version": version,
@@ -338,6 +341,88 @@ class PhaseTwoTest(unittest.TestCase):
                           actual["producer_invalid_date_rows"]), ("matched", 1, 1))
         self.assertEqual((empty["status"], absent["status"]), ("matched", "insufficient_evidence"))
         self.assertEqual(import_report(self.db, {**report, "feeds": list(reversed(feeds))}), [actual, empty, absent])
+
+    def test_restart_from_checkpoint_and_retire_unsent_attempt(self):
+        event = self.split_transaction_event()
+        sid = register(self.db, self.root, event, BANKS)
+        correction = json.loads((self.root / "split-1.jsonl").read_bytes())
+        correction["transaction_amount"] = 777
+        newer = register(self.db, self.root, self.stage("ctms.fact.transactions", [correction], version=2), BANKS)
+        reader = self.open_readback()
+        producer = new_producer()
+        # Interrupt the normal path after the first checkpoint and before the next authorization.
+        def interrupt_second(root, uri, digest, expected):
+            if uri == "split-1.jsonl":
+                raise OSError("staging unavailable")
+            return checked_rows(root, uri, digest, expected)
+
+        with patch("ctms_producer.pipeline.worker.checked_rows", side_effect=interrupt_second):
+            with self.assertRaisesRegex(OSError, "staging unavailable"):
+                process(self.db, self.root, sid, producer, BANKS)
+        self.assertEqual(self.db.execute("SELECT ordinal,acknowledged FROM chunk_receipts").fetchall(), [(0, 1)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM transaction_dates").fetchone()[0], 0)
+        self.assertIsNone(reserve(self.db, newer))
+        self.db.execute("UPDATE submissions SET reserved_until=clock_timestamp() WHERE id=%s", (sid,))
+        # This sender exits just after authorization, before handing any records to Kafka.
+        sender = self.operator_connection()
+        claim = reserve(sender, sid)
+        self.assertIsNotNone(begin_delivery(sender, claim))
+        sender.close()
+        self.assertIsNone(reserve(self.db, sid))
+        self.assertFalse(release_unsent(self.db, sid, 0, claim.attempt, evidence="wrong ordinal"))
+        already_sent = self.read_deliveries(*reader)
+        key = ("ctms.fact.transactions", "B01|T-001")
+        self.assertEqual([v["transaction_amount"] for v in already_sent[key]], [12500])
+        self.assertTrue(release_unsent(self.db, sid, 1, claim.attempt, evidence="sender closed; offset window checked"))
+        self.assertFalse(process_reserved(self.db, self.root, claim, producer, BANKS))
+        reader = self.open_readback()
+        self.assertTrue(process(self.db, self.root, sid, new_producer(), BANKS))
+        self.assertEqual(self.db.execute("SELECT acknowledged,rejected FROM submissions WHERE id=%s",
+                                         (sid,)).fetchone(), (2, 0))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM transaction_dates").fetchone()[0], 1)
+        # Only the second chunk is emitted by the replacement worker. Then v2 may start.
+        self.assertEqual([v["transaction_amount"] for v in self.read_deliveries(*reader)[key]], [12000])
+        reader = self.open_readback()
+        self.assertTrue(process(self.db, self.root, newer, producer, BANKS))
+        self.assertFalse(release_unsent(self.db, sid, 1, claim.attempt, evidence="stale recovery"))
+        self.assertFalse(process(self.db, self.root, sid, producer, BANKS))
+        self.assertEqual([v["transaction_amount"] for v in self.read_deliveries(*reader)[key]], [777])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM chunk_recoveries").fetchone()[0], 1)
+
+    def test_broker_ack_before_checkpoint_leaves_chunk_blocked(self):
+        event = self.split_transaction_event()
+        sid = register(self.db, self.root, event, BANKS)
+        newer = register(self.db, self.root, {**event, "submission_version": 2, "event_id": "e2",
+                                              "submission_id": "v2"}, BANKS)
+        producer = new_producer()
+        reader = self.open_readback()
+
+        class InterruptedAfterFlush(BaseException):
+            pass
+
+        class InterruptSecondFlush:
+            poll = producer.poll
+            produce = producer.produce
+            flushes = 0
+
+            def flush(self, timeout):
+                pending = producer.flush(timeout)
+                self.flushes += 1
+                if self.flushes == 2 and pending == 0:
+                    raise InterruptedAfterFlush()
+                return pending
+
+        sender = self.operator_connection()
+        with self.assertRaises(InterruptedAfterFlush):
+            process(sender, self.root, sid, InterruptSecondFlush(), BANKS)
+        sender.close()
+        self.assertEqual(self.db.execute("SELECT state,active_chunk,acknowledged FROM submissions WHERE id=%s",
+                                         (sid,)).fetchone(), ("producing", 1, 1))
+        self.assertEqual(self.db.execute("SELECT ordinal FROM chunk_receipts").fetchall(), [(0,)])
+        self.assertIsNone(reserve(self.db, sid))
+        self.assertIsNone(reserve(self.db, newer))
+        observed = self.read_deliveries(*reader)["ctms.fact.transactions", "B01|T-001"]
+        self.assertEqual([v["transaction_amount"] for v in observed], [12500, 12000])
 
     def test_version_order_expiry_and_stale_sender(self):
         sid = self.event["submission_id"]

@@ -57,7 +57,7 @@ def compare_feed(conn, feed, start, end):
                         AND delivery_finished_at < %(end)s AND invalid_date_rows IS NOT NULL) IS TRUE AS covered
                 FROM submissions
                 WHERE bank=%(bank_id)s AND topic=%(topic)s AND business_date=%(business_date)s
-                  AND state <> 'pending'
+                  AND (state <> 'pending' OR delivery_started_at IS NOT NULL)
                   AND coalesce(delivery_started_at, registered_at, '-infinity') < %(end)s
                   AND coalesce(delivery_finished_at, 'infinity') >= %(start)s
             )

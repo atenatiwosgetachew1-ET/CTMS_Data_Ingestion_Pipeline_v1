@@ -37,7 +37,20 @@ The integration suite creates a fresh database schema per case and reads the Kaf
 
 For this synthetic gateway, each bank/topic assigns contiguous positive versions starting at 1 across business dates. A version can arrive early. Its worker becomes eligible after the preceding version commits. Agree the source sequence with the gateway owner before integration. Repeated keys within a submission stay in source order on one worker.
 
-On the isolated stack, `python3 -m ctms_producer.pipeline.demo --isolated-dev --next tests/fixtures/partner` claims one eligible submission, or reports idle. Use the same immutable staging root on every worker. Database row locks allow another worker to take a different ready submission. PostgreSQL enforces a 60-second pre-send reservation. A worker whose reservation expires must acquire a new token before sending. Once delivery starts, a crash keeps the lane blocked pending sender retirement and delivery reconciliation. This is submission-level ownership. Parallel chunk ownership and the 210-feed completeness gate remain open.
+On the isolated stack, `python3 -m ctms_producer.pipeline.demo --isolated-dev --next tests/fixtures/partner` discovers an eligible submission and works through its chunks in manifest order. Use the same immutable staging root on every worker. PostgreSQL enforces a 60-second pre-send reservation for the next chunk. Each chunk's flush, delivery counts, quarantine entries and key digests must agree before the worker records its receipt. After a checkpoint another worker can reserve the next ordinal. Transaction timestamp references become visible to Feature submissions when the entire Transaction submission commits.
+
+### Recover an interrupted chunk
+
+A worker interrupted during staging can be replaced after its pre-send reservation expires. Run the normal worker again. It skips ordinals with committed receipts. A worker interrupted after send authorization can leave the submission `producing` or `parked`. Inspect `state`, `active_chunk`, `attempt` and `failure` on the submission, and inspect `chunk_receipts` for its completed ordinals. Older parked submissions without a recorded ordinal require separate investigation.
+
+For the isolated stack, first retire the previous sender, resolve its outstanding Kafka requests, and reconcile the affected partition offsets and staged rows. If the evidence establishes that **zero messages from the unfinished chunk reached Kafka**, release that exact attempt and run a worker again:
+
+```bash
+python3 -m ctms_producer.pipeline.recovery --isolated-dev SUBMISSION_ID ORDINAL ATTEMPT_UUID \
+  --sender-retired --confirmed-unsent --evidence "reference to sender and broker checks"
+```
+
+The operator supplies the evidence. PostgreSQL audits a successful release in `chunk_recoveries`. A failed match on the attempt, ordinal or version leaves the lane as it was. Keep partially landed or indeterminate deliveries blocked for consumer-assisted resolution. Preserve their staging and broker evidence.
 
 ## Pause and resume a bank/topic
 
