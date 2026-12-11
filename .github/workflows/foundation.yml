@@ -5,13 +5,22 @@ permissions:
 jobs:
   development-stack:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r requirements.txt
       - run: python3 -m unittest discover -s tests -v
       - run: bash -n scripts/check-dev.sh
       - run: docker compose config --quiet
       - run: bash scripts/check-dev.sh --isolated-dev
+      - name: Measure Phase 1 single-worker throughput
+        run: |
+          set -o pipefail
+          python3 -m benchmarks.phase1 --isolated-dev | tee phase1-results.json
+          cat phase1-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
