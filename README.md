@@ -60,6 +60,8 @@ Each report row identifies a bank, topic and business date. The synthetic compar
 
 Only deliveries wholly inside the window supply complete evidence. Overlapping sends, uncertain attempts, legacy deliveries without timestamps, and feeds without any covered submission cannot substantiate a match. An explicit committed zero-row submission can. The import prints per-feed evidence and exits with status 1 if a reported feed has a mismatch or insufficient evidence. Reimporting the same run returns its original comparison. Conflicting reuse of a run ID fails. The daily feed report includes the latest reported window and covered version. Feeds omitted from a report receive no result for that window. Confirm window and counting rules with the consumer team before pilot.
 
+The hosted integration test `test_full_business_day` exercises all 35 banks and six topics across the 07:00 and 19:00 synthetic reporting windows. It builds the consumer counts from Kafka readback and checks every feed's final arrival, delivery, and report coverage, including a correction omitted from the second report.
+
 ## GitHub workflow
 
 Work on a feature branch, run the development check, and open a pull request to main. The Foundation workflow runs the same smoke check on a GitHub runner. Attach the relevant phase gate evidence and obtain human review before merge.

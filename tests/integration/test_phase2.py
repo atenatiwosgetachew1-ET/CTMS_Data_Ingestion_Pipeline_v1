@@ -37,16 +37,18 @@ class PhaseTwoTest(unittest.TestCase):
         self.db.execute(sql.SQL("SET search_path TO {}").format(schema))
         self.db.execute(SCHEMA.read_text())
 
-    def stage(self, topic, rows):
+    def stage(self, topic, rows, *, bank="B01", version=1):
         category = topic.split(".")[-1]
-        uri = category + ".ndjson"
+        stem = f"{bank}-{category}-v{version}"
+        uri = stem + ".ndjson"
         data = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
         (self.root / uri).write_bytes(data)
         manifest = json.dumps({"chunks": [dict(uri=uri, checksum_sha256=sha256(data).hexdigest(),
                                                 expected_rows=len(rows))]}).encode()
-        manifest_uri = category + ".manifest"
+        manifest_uri = stem + ".manifest"
         (self.root / manifest_uri).write_bytes(manifest)
-        return {**self.event, "event_id": category + "-event", "submission_id": category + "-submission",
+        return {**self.event, "event_id": stem + "-event", "submission_id": stem + "-submission",
+                "bank_id": bank, "submission_version": version,
                 "category": category, "manifest_uri": manifest_uri, "expected_rows": len(rows),
                 "checksum_sha256": sha256(manifest).hexdigest()}
 
@@ -96,7 +98,7 @@ class PhaseTwoTest(unittest.TestCase):
         self.db.execute(SCHEMA.read_text())
         self.assertEqual(current_feed()["arrival_status"], "unknown")
 
-    def test_one_bank_six_topics(self):
+    def open_readback(self):
         consumer = Consumer({"bootstrap.servers": BROKER, "group.id": uuid.uuid4().hex,
                              "enable.auto.commit": False, "allow.auto.create.topics": False})
         self.addCleanup(consumer.close)
@@ -109,7 +111,25 @@ class PhaseTwoTest(unittest.TestCase):
                 _, high = consumer.get_watermark_offsets(tp, timeout=10)
                 partitions.append(TopicPartition(topic, pid, high))
         consumer.assign(partitions)
+        return consumer, partitions
 
+    def read_deliveries(self, consumer, partitions):
+        # Each test owns the isolated broker while reading its offset window.
+        remaining = sum(consumer.get_watermark_offsets(tp, timeout=10)[1] - tp.offset for tp in partitions)
+        actual = defaultdict(list)
+        deadline = time.monotonic() + 30
+        while remaining and time.monotonic() < deadline:
+            message = consumer.poll(0.5)
+            if message is None:
+                continue
+            self.assertIsNone(message.error())
+            actual[message.topic(), message.key().decode()].append(json.loads(message.value()))
+            remaining -= 1
+        self.assertEqual(remaining, 0)
+        return actual
+
+    def test_one_bank_six_topics(self):
+        consumer, partitions = self.open_readback()
         examples = json.loads((ROOT / "tests/fixtures/wire-examples.json").read_text())
         expected = defaultdict(list)
         producer = new_producer()
@@ -136,24 +156,116 @@ class PhaseTwoTest(unittest.TestCase):
                     row["account_open_date"] = "2019-03-15"
                 expected[topic, key].append(row)
 
-        # Read the precise offset window written by this trial, including any unexpected duplicates.
-        remaining = sum(consumer.get_watermark_offsets(tp, timeout=10)[1] - tp.offset for tp in partitions)
-        actual = defaultdict(list)
-        deadline = time.monotonic() + 30
-        while remaining and time.monotonic() < deadline:
-            message = consumer.poll(0.5)
-            if message is None:
-                continue
-            self.assertIsNone(message.error())
-            actual[message.topic(), message.key().decode()].append(json.loads(message.value()))
-            remaining -= 1
-        self.assertEqual(remaining, 0)
+        actual = self.read_deliveries(consumer, partitions)
         self.assertEqual(dict(actual), dict(expected))
         feed, = json.loads((self.root / "consumer-report.json").read_text())["feeds"]
         landed = {key for (topic, key), rows in actual.items() if topic == feed["topic"]
                   and rows[-1]["bank_id"] == feed["bank_id"]
                   and rows[-1]["transaction_date_time"][:10] == feed["business_date"]}
         self.assertEqual(len(landed), feed["distinct_landed_keys"])
+
+    def test_full_business_day(self):
+        template = json.loads((self.root / "consumer-report.json").read_text())
+        day = date.fromisoformat(self.event["business_date"])
+        morning, evening = window_time(template["window_start"]), window_time(template["window_end"])
+        schedule_day(self.db, day, morning - timedelta(minutes=30))
+        examples = {}
+        for example in json.loads((ROOT / "tests/fixtures/wire-examples.json").read_text()):
+            examples.setdefault(example["topic"], example)
+        grid = [(bank, topic) for bank in BANKS for topic in examples]
+        self.assertEqual(set(examples), set(TOPICS))
+        self.assertEqual(len(grid), 210)
+
+        account = "ctms.master.account"
+        missing, late, empty = ("B35", account), ("B34", account), ("B33", account)
+        omitted, corrected = ("B32", account), ("B31", account)
+        unreported_correction, mismatch = ("B30", account), ("B29", account)
+        producer = new_producer()
+
+        def run_window(run_id, start, end, feeds, corrections, omissions):
+            reader = self.open_readback()
+            submitted = []
+            expected_keys = set()
+            for bank, topic in feeds:
+                identity = (bank, topic)
+                example = examples[topic]
+                value = {**example["value"], "bank_id": bank}
+                if "transaction_date_time" in value:
+                    value["transaction_date_time"] = day.isoformat() + "T05:00:00Z"
+                if identity in corrections:
+                    value["account_balance"] = 9.75
+                rows = [] if identity == empty else [value]
+                event = self.stage(topic, rows, bank=bank, version=2 if identity in corrections else 1)
+                sid = register(self.db, self.root, event, BANKS)
+                self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+                submitted.append(sid)
+                if rows:
+                    expected_keys.add((topic, bank + "|" + example["key"].split("|", 1)[1]))
+
+            # Move only this test schema's worker timestamps onto the fixture's historical clock.
+            receipt = end - timedelta(hours=1)
+            self.db.execute("""
+                UPDATE submissions SET registered_at=%s, delivery_started_at=%s, delivery_finished_at=%s
+                WHERE id=ANY(%s)
+            """, (receipt, receipt + timedelta(seconds=1), receipt + timedelta(seconds=2), submitted))
+            observed = self.read_deliveries(*reader)
+            self.assertEqual(set(observed), expected_keys)
+            landed = defaultdict(set)
+            for (topic, key), values in observed.items():
+                value, = values
+                bank = value["bank_id"]
+                self.assertEqual(bank, key.split("|", 1)[0])
+                landed[bank, topic].add(key)
+                if topic == account:
+                    expected_balance = 9.75 if (bank, topic) in corrections else examples[topic]["value"]["account_balance"]
+                    self.assertEqual(value["account_balance"], expected_balance)
+
+            report_rows = []
+            for bank, topic in feeds:
+                if (bank, topic) in omissions:
+                    continue
+                distinct = len(landed[bank, topic])
+                if (bank, topic) == mismatch:
+                    distinct += 1  # Inject one consumer-side discrepancy.
+                report_rows.append({**template["feeds"][0], "bank_id": bank, "topic": topic,
+                                    "distinct_landed_keys": distinct})
+            report = dict(run_id=run_id, window_start=start.isoformat(), window_end=end.isoformat(), feeds=report_rows)
+            results = import_report(self.db, report)
+            self.assertEqual(len(results), len(report_rows))
+            for result in results:
+                identity = (result["bank_id"], result["topic"])
+                self.assertEqual(result["status"], "mismatch" if identity == mismatch else "matched", identity)
+
+        morning_feeds = [identity for identity in grid if identity not in (missing, late)]
+        run_window("day-am", morning - timedelta(hours=12), morning, morning_feeds, set(), {omitted})
+        morning_grid = daily_report(self.db, day)
+        self.assertEqual({(r["bank"], r["topic"]) for r in morning_grid if r["arrival_status"] == "missing"},
+                         {missing, late})
+        run_window("day-pm", morning, evening, [late, corrected, unreported_correction],
+                   {corrected, unreported_correction}, {unreported_correction})
+
+        final = daily_report(self.db, day)
+        self.assertEqual(len(final), 210)
+        self.assertEqual({(r["bank"], r["topic"]) for r in final}, set(grid))
+        for row in final:
+            identity = (row["bank"], row["topic"])
+            with self.subTest(feed=identity):
+                if identity == missing:
+                    self.assertEqual(row["arrival_status"], "missing")
+                    for field in ("submission_id", "delivery_state", "expected_rows", "last_report_id", "last_report_status"):
+                        self.assertIsNone(row[field])
+                    continue
+                self.assertEqual(row["arrival_status"], "late" if identity == late else "on_time")
+                self.assertEqual(row["delivery_state"], "committed")
+                self.assertEqual(row["expected_rows"], 0 if identity == empty else 1)
+                self.assertEqual(row["version"], 2 if identity in (corrected, unreported_correction) else 1)
+                if identity == omitted:
+                    self.assertIsNone(row["last_report_id"])
+                    self.assertIsNone(row["last_report_status"])
+                    continue
+                self.assertEqual(row["last_report_id"], "day-pm" if identity in (late, corrected) else "day-am")
+                self.assertEqual(row["last_report_version"], 2 if identity == corrected else 1)
+                self.assertEqual(row["last_report_status"], "mismatch" if identity == mismatch else "matched")
 
     def test_consumer_run_import_and_window_evidence(self):
         report = json.loads((self.root / "consumer-report.json").read_text())

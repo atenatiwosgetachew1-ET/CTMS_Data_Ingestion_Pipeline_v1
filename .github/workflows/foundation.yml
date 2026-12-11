@@ -16,7 +16,7 @@ jobs:
       - run: bash -n scripts/check-dev.sh
       - run: docker compose config --quiet
       - run: bash scripts/check-dev.sh --isolated-dev
-      - name: Verify Phase 2 synthetic hand-off against PostgreSQL and Kafka
+      - name: Verify synthetic delivery and full-day feed reconciliation against PostgreSQL and Kafka
         run: python3 -m unittest discover -s tests/integration -v
       - name: Measure Phase 1 single-worker throughput
         run: |
