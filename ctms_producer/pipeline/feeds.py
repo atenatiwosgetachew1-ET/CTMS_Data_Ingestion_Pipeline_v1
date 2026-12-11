@@ -44,12 +44,21 @@ def daily_report(conn, day):
             )
             SELECT e.bank, e.topic, e.business_date, e.deadline, s.id AS submission_id,
                    s.version, s.state AS delivery_state, s.expected_rows,
+                   last_report.run_id AS last_report_id, last_report.window_end AS last_report_window_end,
+                   last_report.result->>'status' AS last_report_status,
+                   (last_report.result->>'latest_covered_version')::bigint AS last_report_version,
                    CASE WHEN s.id IS NULL AND statement_timestamp() >= e.deadline THEN 'missing'
                         WHEN s.id IS NULL THEN 'expected'
                         WHEN s.first_known_receipt <= e.deadline THEN 'on_time'
                         WHEN s.unknown_receipt THEN 'unknown'
                         ELSE 'late' END AS arrival_status
             FROM feed_expectations e LEFT JOIN latest s USING (bank, topic)
+            LEFT JOIN LATERAL (
+                SELECT r.run_id, r.window_end, f.result
+                FROM consumer_feed_results f JOIN consumer_runs r USING (run_id)
+                WHERE f.bank=e.bank AND f.topic=e.topic AND f.business_date=e.business_date
+                ORDER BY r.window_end DESC, r.imported_at DESC, r.run_id DESC LIMIT 1
+            ) last_report ON true
             WHERE e.business_date=%s ORDER BY e.bank, e.topic
         """, (day, day))
         rows = cur.fetchall()

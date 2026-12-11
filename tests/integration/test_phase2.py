@@ -18,6 +18,7 @@ from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.feeds import daily_report, schedule_day
 from ctms_producer.pipeline.planner import ROOT, TOPICS, register
+from ctms_producer.pipeline.reconciliation import import_report, window_time
 from ctms_producer.pipeline.worker import process, process_reserved
 
 
@@ -153,6 +154,77 @@ class PhaseTwoTest(unittest.TestCase):
                   and rows[-1]["bank_id"] == feed["bank_id"]
                   and rows[-1]["transaction_date_time"][:10] == feed["business_date"]}
         self.assertEqual(len(landed), feed["distinct_landed_keys"])
+
+    def test_consumer_run_import_and_window_evidence(self):
+        report = json.loads((self.root / "consumer-report.json").read_text())
+        feed, = report["feeds"]
+        start, end = window_time(report["window_start"]), window_time(report["window_end"])
+        day = date.fromisoformat(feed["business_date"])
+        schedule_day(self.db, day, end)
+
+        # Split the fixture's repeated key across two chunks and submit it again in v2.
+        lines = (self.root / "transactions.jsonl").read_bytes().splitlines(keepends=True)
+        chunks = []
+        for i, line in enumerate(lines):
+            uri = f"split-{i}.jsonl"
+            (self.root / uri).write_bytes(line)
+            chunks.append(dict(uri=uri, expected_rows=1, checksum_sha256=sha256(line).hexdigest()))
+        manifest = json.dumps({"chunks": chunks}).encode()
+        (self.root / "split.manifest").write_bytes(manifest)
+        event = {**self.event, "manifest_uri": "split.manifest", "checksum_sha256": sha256(manifest).hexdigest()}
+        producer = new_producer()
+        for version in (1, 2, 3):
+            sid = register(self.db, self.root, {**event, "submission_version": version,
+                           "event_id": f"e{version}", "submission_id": f"s{version}"}, BANKS)
+            self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+            # Replay the historical fixture clock. Version 3 starts at the next window boundary.
+            first = start if version < 3 else end
+            self.db.execute("UPDATE submissions SET delivery_started_at=%s,delivery_finished_at=%s WHERE id=%s",
+                            (first, first + timedelta(seconds=1), sid))
+
+        result, = import_report(self.db, report)
+        self.assertEqual((result["status"], result["acknowledged"], result["distinct_produced_keys"],
+                          result["latest_covered_version"]), ("matched", 4, 1, 2))
+        daily = next(r for r in daily_report(self.db, day) if r["submission_id"] == "s3")
+        self.assertEqual((daily["version"], daily["last_report_version"], daily["last_report_status"]),
+                         (3, 2, "matched"))
+        wrong = {**feed, "distinct_landed_keys": 2, "invalid_date_rows": 1, "quarantined_rows": 1}
+        with self.assertRaisesRegex(ValueError, "conflicting content"):
+            import_report(self.db, {**report, "feeds": [wrong]})
+        mismatch, = import_report(self.db, {**report, "run_id": "bad-counts", "feeds": [wrong]})
+        self.assertEqual(mismatch["status"], "mismatch")
+        self.assertCountEqual(mismatch["discrepancies"],
+                              ["distinct_landed_keys", "invalid_date_rows", "quarantined_rows"])
+
+        self.db.execute("UPDATE submissions SET delivery_finished_at=%s WHERE id='s2'", (end,))
+        uncertain, = import_report(self.db, {**report, "run_id": "boundary"})
+        self.assertEqual((uncertain["status"], uncertain["uncertain_submissions"]), ("insufficient_evidence", 1))
+        self.assertEqual(import_report(self.db, report), [result])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            import_report(self.db, {**report, "run_id": "duplicate", "feeds": [feed, feed]})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM consumer_runs").fetchone()[0], 3)
+
+    def test_consumer_counts_for_rejected_empty_and_absent_feeds(self):
+        template = json.loads((self.root / "consumer-report.json").read_text())
+        feed = template["feeds"][0]
+        start = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+        topic = "ctms.master.account"
+        event = self.stage(topic, [{"bank_id": "B01"}, {"bank_id": "B01", "account_number": "A",
+                                                        "account_open_date": "bad-date"}])
+        producer = new_producer()
+        sid = register(self.db, self.root, event, BANKS)
+        self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+        empty = {**self.stage(topic, []), "bank_id": "B02", "submission_id": "empty", "event_id": "empty"}
+        self.assertTrue(process(self.db, self.root, register(self.db, self.root, empty, BANKS), producer, BANKS))
+        end = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+        feeds = [{**feed, "topic": topic, "bank_id": bank, "distinct_landed_keys": int(bank == "B01")}
+                 for bank in ("B01", "B02", "B03")]
+        report = {**template, "window_start": start.isoformat(), "window_end": end.isoformat(), "feeds": feeds}
+        actual, empty, absent = import_report(self.db, report)
+        self.assertEqual((actual["status"], actual["producer_quarantined_rows"],
+                          actual["producer_invalid_date_rows"]), ("matched", 1, 1))
+        self.assertEqual((empty["status"], absent["status"]), ("matched", "insufficient_evidence"))
+        self.assertEqual(import_report(self.db, {**report, "feeds": list(reversed(feeds))}), [actual, empty, absent])
 
     def test_version_order_expiry_and_stale_sender(self):
         sid = self.event["submission_id"]

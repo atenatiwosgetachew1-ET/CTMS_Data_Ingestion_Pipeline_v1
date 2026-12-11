@@ -39,7 +39,7 @@ def begin_delivery(conn, reservation):
     if not conn.autocommit:
         raise ValueError("delivery ownership must commit before sending")
     return conn.execute("""
-        UPDATE submissions SET state='producing', reserved_until=NULL
+        UPDATE submissions SET state='producing', reserved_until=NULL, delivery_started_at=clock_timestamp()
         WHERE id=%s AND attempt=%s AND state='pending' AND reserved_until > clock_timestamp()
         RETURNING bank,topic,business_date,descriptor
         """, (reservation.submission_id, reservation.attempt)).fetchone()

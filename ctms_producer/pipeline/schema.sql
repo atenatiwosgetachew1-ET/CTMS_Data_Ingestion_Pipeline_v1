@@ -59,3 +59,29 @@ CREATE TABLE IF NOT EXISTS feed_expectations (
     deadline timestamptz NOT NULL,
     PRIMARY KEY (business_date, bank, topic)
 );
+
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS delivery_started_at timestamptz;
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS delivery_finished_at timestamptz;
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS invalid_date_rows bigint;
+
+CREATE TABLE IF NOT EXISTS delivered_keys (
+    submission_id text NOT NULL REFERENCES submissions(id),
+    key_digest bytea NOT NULL,
+    PRIMARY KEY (submission_id, key_digest)
+);
+
+CREATE TABLE IF NOT EXISTS consumer_runs (
+    run_id text PRIMARY KEY,
+    window_start timestamptz NOT NULL,
+    window_end timestamptz NOT NULL CHECK (window_end > window_start),
+    report jsonb NOT NULL,
+    imported_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS consumer_feed_results (
+    run_id text NOT NULL REFERENCES consumer_runs,
+    bank text NOT NULL,
+    topic text NOT NULL,
+    business_date date NOT NULL,
+    result jsonb NOT NULL,
+    PRIMARY KEY (bank, topic, business_date, run_id)
+);

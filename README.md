@@ -50,6 +50,16 @@ python3 -m ctms_producer.pipeline.feeds --isolated-dev 2026-11-01
 
 Both commands print the current 210-row report. Repeating the same schedule is safe. An absent feed moves from `expected` to `missing` at its deadline. A registered empty manifest has a submission ID and zero expected rows. Arrival timeliness uses the first registered submission for that date, while the delivery state and row count follow the highest version. A correction can therefore be pending on a feed that first arrived on time. Historical submissions with insufficient receipt-time evidence report `unknown`.
 
+## Phase 3 consumer reconciliation
+
+On the isolated stack, import a closed consumer run with
+`python3 -m ctms_producer.pipeline.reconciliation --isolated-dev tests/fixtures/partner/consumer-report.json`.
+The example describes a historical window. For a fresh demo, give the report a new run ID and offset-qualified bounds around the actual delivery. The integration test reproduces the fixture's historical times.
+
+Each report row identifies a bank, topic and business date. The synthetic comparison uses a start-inclusive, end-exclusive window. The worker records key digests and producer-side rejection and date counts in the same transaction as successful delivery. Repeated keys count once across chunks and submission versions in that window. An unexplained consumer quarantine or invalid date is a discrepancy even if the producer also rejected source rows. The producer removes or rejects the affected data before sending.
+
+Only deliveries wholly inside the window supply complete evidence. Overlapping sends, uncertain attempts, legacy deliveries without timestamps, and feeds without any covered submission cannot substantiate a match. An explicit committed zero-row submission can. The import prints per-feed evidence and exits with status 1 if a reported feed has a mismatch or insufficient evidence. Reimporting the same run returns its original comparison. Conflicting reuse of a run ID fails. The daily feed report includes the latest reported window and covered version. Feeds omitted from a report receive no result for that window. Confirm window and counting rules with the consumer team before pilot.
+
 ## GitHub workflow
 
 Work on a feature branch, run the development check, and open a pull request to main. The Foundation workflow runs the same smoke check on a GitHub runner. Attach the relevant phase gate evidence and obtain human review before merge.
