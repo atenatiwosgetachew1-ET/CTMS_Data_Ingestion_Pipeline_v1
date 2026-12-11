@@ -1,0 +1,9 @@
+{
+  "chunks": [
+    {
+      "uri": "transactions.jsonl",
+      "expected_rows": 2,
+      "checksum_sha256": "a3db6cff5e1ebb90db6935c34909498b05dbde13473193d2412e39726f2df6e2"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+# Fixture checksums cover the exact staged bytes.
+tests/fixtures/partner/* text eol=lf

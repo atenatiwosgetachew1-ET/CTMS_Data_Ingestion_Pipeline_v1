@@ -1,0 +1,15 @@
+{
+  "run_id": "synthetic-run-1",
+  "window_start": "2026-11-01T07:00:00Z",
+  "window_end": "2026-11-01T19:00:00Z",
+  "feeds": [
+    {
+      "bank_id": "B01",
+      "topic": "ctms.fact.transactions",
+      "business_date": "2026-11-01",
+      "distinct_landed_keys": 1,
+      "quarantined_rows": 0,
+      "invalid_date_rows": 0
+    }
+  ]
+}

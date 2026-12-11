@@ -1,0 +1,12 @@
+{
+  "event_id": "synthetic-event-1",
+  "submission_id": "synthetic-submission-1",
+  "submission_version": 1,
+  "category": "transactions",
+  "bank_id": "B01",
+  "business_date": "2026-11-01",
+  "received_at": "2026-11-01T16:00:00Z",
+  "manifest_uri": "manifest.json",
+  "checksum_sha256": "9cee41fa1a4e8163cb03b9c1368168691074b90246a0109fba46ff253092c96a",
+  "expected_rows": 2
+}

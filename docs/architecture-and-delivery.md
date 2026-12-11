@@ -33,6 +33,18 @@ Start with structured logs and counters. During a representative burst record ot
 
 The consumer team owns production topics and settings. Use confluent-kafka with acks=all, idempotence, murmur2_random, bounded queues and zstd. Configure endpoints and security at deployment. Count successful delivery callbacks per attempt. Move PENDING → LEASED → PRODUCING → COMMITTED only after checksum validation, input accounting (read = sent + quarantined), flush completion, zero unresolved sends and acknowledged = sent. Commit counts and attempt state atomically. VERIFIED requires a matching consumer report.
 
+## Provisional gateway and consumer interfaces
+
+Producer development uses two synthetic partner interfaces. Replace the fixture readers with partner adapters when samples become available. The November 12 wire contract still governs Kafka output.
+
+| Boundary | Development assumption | Confirmation for integrated testing |
+|---|---|---|
+| Gateway | An at-least-once event identifies a complete immutable manifest. Its SHA-256 covers the exact manifest bytes. Each listed chunk has its own byte checksum and row count. An explicit empty manifest means zero rows. The fixture uses relative paths and JSON Lines as staged input. | Compare one real hand-off format, identity scope, ordering, checksum scope, completion signal and storage access with the gateway owner. |
+| Consumer | A report identifies one run and a half-open UTC test window. Per bank/topic/business date it counts distinct keys touched and landed during that run, plus quarantine and invalid-date row counts. Two updates to one key contribute one landed key. Missing reports or feed entries leave verification pending. | Match a test-table run to the same producer window, confirm whether counts cover changes or entire table partitions, and agree how to identify consumed offsets. |
+| Corrections | Process versions in order for each bank/topic. Block replay of an older version once a newer version starts. Hold identifiers containing the pipe delimiter for review because they can produce colliding keys. | Confirm timestamp mode, repeated-send behavior and allowed identity characters before pilot. |
+
+[The fixture set](../tests/fixtures/partner) contains a gateway event, manifest, staged rows and expected consumer report. The report is a development expectation. Only evidence from the actual consumer qualifies a real submission for VERIFIED.
+
 ## Failure boundaries
 
 - PostgreSQL owns leases and uses its own time for expiry. Renew and finalize conditionally on the current attempt token. Lost ownership stops new sends. A database token alone cannot revoke Kafka requests already buffered by a paused or partitioned process.
@@ -53,9 +65,9 @@ The consumer team owns production topics and settings. Use confluent-kafka with 
 
 Weeks follow design section 17 and assume one to two engineers. Record commit, fixture revision, deployment shape, measured results and reviewer for each exit gate. Overlapping weeks depend on the preceding evidence.
 
-- [ ] **0 · Weeks 1–2 · Align and bootstrap.** Platform owner runs the Compose smoke check on an isolated development host or GitHub-hosted runner. Consumer owner supplies the contract, authorized bank list, timestamp type, replay semantics, field clearing rules, report sample, timezone, drain budget and test-table access. Gateway owner confirms hand-off, checksums, date conventions, version sequencing and zero-feed semantics. Infrastructure confirms staging, ACLs, broker quota and available disk. Exit with generated specs loading, six local topics verified and decisions recorded.
+- [x] **0 · Weeks 1–2 · Producer development foundation.** The hosted stack passed, the contract catalog loads and the provisional interfaces above are recorded. Proceed with synthetic inputs. Carry partner and infrastructure confirmations into integration and pilot readiness.
 - [ ] **1 · Weeks 2–4 · Validate the contract.** Build pure validator, key builder and serializer. Run golden and property tests across all six topics including null tokens, quoted numerics, invalid dates, casing and related-party composite keys. Record one-process RSS and rows/s. Exit with clean fixtures passing and each deliberate violation classified.
-- [ ] **2 · Weeks 4–6 · Deliver one synthetic bank.** Implement hand-off and one worker through a test broker. Inject duplicate events, corrupt input and delivery failure. Exit with consumer test-table evidence of expected distinct keys, zero invalid dates and zero unexpected rejects.
+- [ ] **2 · Weeks 4–6 · Deliver one synthetic bank.** Implement hand-off and one worker through a test broker. Inject duplicate events, corrupt input and delivery failure. Verify broker output and fixture report counts to complete the producer milestone. Record a separate integration result against the consumer test tables when available. Require that result before using real bank data.
 - [ ] **3 · Weeks 6–9 · Prove control and completeness.** Implement durable leases, version gates, replay, pause, deadlines and report import. Simulate 210 feeds including late, missing, corrected and empty cases. Exit after crash/retry, stale-sender and repeated-key tests preserve the newest value and every feed has the expected reconciliation status.
 - [ ] **4 · Weeks 9–11 · Qualify scale.** Run the two-node drill and representative peak load on a test cluster. Exercise worker, database, broker and consumer interruptions, queue saturation and clock skew. Exit with measured worker count, recovery time, broker headroom, agreed production window and zero unexplained loss or order reversals.
 - [ ] **5 · Weeks 11–13 · Pilot.** With approval, select 2–3 banks spanning size and format variation. Run alongside existing processing for at least a week. Exit with daily reconciliation, reviewed rejection reports and operations acceptance.
