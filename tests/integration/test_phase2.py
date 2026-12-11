@@ -13,9 +13,10 @@ from confluent_kafka import Consumer, TopicPartition
 import psycopg
 from psycopg import sql
 
+from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.planner import ROOT, TOPICS, register
-from ctms_producer.pipeline.worker import process
+from ctms_producer.pipeline.worker import process, process_reserved
 
 
 class PhaseTwoTest(unittest.TestCase):
@@ -104,6 +105,47 @@ class PhaseTwoTest(unittest.TestCase):
                   and rows[-1]["bank_id"] == feed["bank_id"]
                   and rows[-1]["transaction_date_time"][:10] == feed["business_date"]}
         self.assertEqual(len(landed), feed["distinct_landed_keys"])
+
+    def test_version_order_expiry_and_stale_sender(self):
+        sid = self.event["submission_id"]
+        correction = {**self.event, "submission_id": sid + "-v2", "event_id": "correction", "submission_version": 2}
+        second = register(self.db, self.root, correction, BANKS)
+        self.assertIsNone(reserve(self.db, second))  # v1 has not arrived.
+        register(self.db, self.root, self.event, BANKS)
+        first = reserve(self.db)
+        self.assertEqual(first.submission_id, sid)
+        self.assertIsNone(reserve(self.db, sid))
+        self.db.execute("UPDATE submissions SET reserved_until=clock_timestamp() WHERE id=%s", (sid,))
+        self.assertIsNone(begin_delivery(self.db, first))
+        replacement = reserve(self.db, sid)
+        self.assertNotEqual(first.attempt, replacement.attempt)
+        producer = new_producer()
+        self.assertFalse(process_reserved(self.db, self.root, first, producer, BANKS))
+        self.assertTrue(process_reserved(self.db, self.root, replacement, producer, BANKS))
+        self.assertTrue(process(self.db, self.root, second, producer, BANKS))
+        self.assertIsNone(reserve(self.db, sid))
+        self.assertFalse(process_reserved(self.db, self.root, replacement, producer, BANKS))
+
+    def test_busy_lane_and_concurrent_discovery(self):
+        sid = register(self.db, self.root, self.event, BANKS)
+        independent = self.stage("ctms.master.account", [])
+        other = register(self.db, self.root, independent, BANKS)
+        with psycopg.connect(DSN, autocommit=True) as another:
+            schema = self.db.execute("SELECT current_schema()").fetchone()[0]
+            another.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            with self.db.transaction():
+                self.db.execute("SELECT id FROM submissions WHERE id=%s FOR UPDATE", (sid,))
+                another.execute("SET statement_timeout='3s'")
+                claim = reserve(another)
+                self.assertEqual(claim.submission_id, other)
+                self.assertIsNone(reserve(another))
+            self.assertIsNotNone(begin_delivery(another, claim))
+            correction = {**independent, "submission_id": "account-v2", "event_id": "e-v2", "submission_version": 2}
+            register(self.db, self.root, correction, BANKS)
+        # Losing the sender session after authorization is ambiguous. Its lane stays blocked.
+        self.assertIsNone(reserve(self.db, other))
+        self.assertIsNone(reserve(self.db, "account-v2"))
+        self.assertEqual(reserve(self.db).submission_id, sid)
 
     def test_quarantine_and_registration_conflicts(self):
         event = self.stage("ctms.master.account", [{"bank_id": "B01"}, {"bank_id": "B01", "account_number": "A"}])

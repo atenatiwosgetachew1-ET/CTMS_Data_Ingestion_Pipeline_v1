@@ -6,6 +6,7 @@ from time import monotonic
 from psycopg.types.json import Jsonb
 
 from ctms_producer.contract.producer import Quarantine, TopicEncoder
+from .claims import begin_delivery, reserve
 from .planner import TOPICS, checked_rows
 
 
@@ -20,10 +21,15 @@ class TransactionDates:
 
 
 def process(conn, root, submission_id, producer, allowed_banks):
-    if not conn.autocommit:
-        raise ValueError("claim must be durable before producing")
-    claim = conn.execute("UPDATE submissions SET state='producing' WHERE id=%s AND state='pending' "
-                         "RETURNING bank,topic,business_date,descriptor", (submission_id,)).fetchone()
+    reservation = reserve(conn, submission_id)
+    if reservation is None:
+        return False
+    return process_reserved(conn, root, reservation, producer, allowed_banks)
+
+
+def process_reserved(conn, root, reservation, producer, allowed_banks):
+    submission_id = reservation.submission_id
+    claim = begin_delivery(conn, reservation)
     if claim is None:
         return False
     bank, topic, day, descriptor = claim
@@ -75,10 +81,13 @@ def process(conn, root, submission_id, producer, allowed_banks):
             if (pending or errors or counts["sent"] != counts["ack"]
                     or counts["ack"] + counts["rejected"] != descriptor["expected_rows"]):
                 raise RuntimeError("submission delivery accounting failed")
-            conn.execute("UPDATE submissions SET state='committed',acknowledged=%s,rejected=%s,field_issues=%s WHERE id=%s",
-                         (counts["ack"], counts["rejected"], Jsonb(dict(field_issues)), submission_id))
+            finished = conn.execute("UPDATE submissions SET state='committed',acknowledged=%s,rejected=%s,field_issues=%s "
+                               "WHERE id=%s AND attempt=%s AND state='producing'",
+                         (counts["ack"], counts["rejected"], Jsonb(dict(field_issues)), submission_id, reservation.attempt))
+            if finished.rowcount != 1:
+                raise RuntimeError("delivery ownership lost")
     except Exception as exc:
-        conn.execute("UPDATE submissions SET state='parked',failure=%s WHERE id=%s",
-                     (type(exc).__name__, submission_id))
+        conn.execute("UPDATE submissions SET state='parked',failure=%s WHERE id=%s AND attempt=%s AND state='producing'",
+                     (type(exc).__name__, submission_id, reservation.attempt))
         raise
     return True

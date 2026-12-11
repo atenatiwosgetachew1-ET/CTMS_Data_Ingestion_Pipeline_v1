@@ -1,8 +1,10 @@
-# Session handoff · Phase 2
+# Session handoff · Phase 3
 
-**Phase 2 model assignment.** GPT-6.2 Astra with High reasoning for the synthetic bank end-to-end path. See the [model roadmap](../CTMS_AI_Model_Development_Guide.md).
+**Phase 3 model assignment.** GPT-6.2 Astra with High reasoning for the control plane and completeness, with Extra High for unresolved concurrency and recovery review.
 
-**Current task.** Verify the hosted Foundation step “Verify Phase 2 synthetic hand-off against PostgreSQL and Kafka” on the Phase 2 commit. Record the run URL and result before closing the producer milestone. Real consumer test-table evidence remains outstanding for pilot.
+**Phase 2 exit.** Commit `34d3333` passed the hosted six-topic PostgreSQL/Kafka integration step, including duplicate events, corruption, quarantine, delivery failure and readback. The repeated benchmark acknowledged 1,000,000 messages in 69.9746 seconds at 14,290.90/s, with 80.3972 worker CPU seconds (12,438.25 messages/CPU second), 2,239.70 mean value bytes and 133,728 KiB peak worker RSS. This is 4.7% below the planning target. Retain both measurements for comparison. Partner test-table verification remains open. [Foundation run 48782267092](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/48782267092)
+
+**Phase 3 progress.** Version gates, pre-send reservations and automatic work discovery are implemented. Fourteen offline tests, the catalog drift check, module compilation and CLI help passed. The new two-session lock, expiry, stale-attempt and correction cases await hosted PostgreSQL/Kafka execution. Run the Foundation workflow for this change. Next implement feed expectations, deadline reporting and consumer reconciliation across 210 synthetic feeds. Chunk-level recovery, operator controls and the full Phase 3 acceptance run remain pending.
 
 **Phase 2 implementation.** The planner records immutable descriptors, event identities and ordered chunks atomically. The worker verifies staged input again before sending, writes quarantine pointers and field diagnostics, and commits only after callback and input counts agree. The demo processes synthetic B01 using loopback Compose endpoints. The hosted integration suite checks all six topics plus duplicate notification, checksum corruption, invalid-row and failed-delivery scenarios.
 

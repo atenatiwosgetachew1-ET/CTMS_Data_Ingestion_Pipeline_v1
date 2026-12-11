@@ -29,9 +29,15 @@ python3 -m ctms_producer.pipeline.demo --isolated-dev tests/fixtures/partner/gat
 python3 -m unittest discover -s tests/integration -v
 ```
 
-The demo registers B01's first submission for a topic, checks the staged bytes and row counts, and claims it in PostgreSQL before delivery. Repeating the demo returns the existing state. Quarantined rows retain the chunk and line pointer. Features use timestamps from previously committed Transactions. Each synthetic chunk must fit in worker memory. The Phase 2 schema admits one submission per bank/topic. Phase 3 adds version ordering, leases and operator recovery. A failed or interrupted send leaves the submission parked or producing for review, since some messages may already have reached Kafka.
+The demo registers B01's first submission for a topic, checks the staged bytes and row counts, and claims it in PostgreSQL before delivery. Repeating the demo returns the existing state. Quarantined rows retain the chunk and line pointer. Features use timestamps from previously committed Transactions. Each synthetic chunk must fit in worker memory. The Phase 3 development schema admits multiple versions and upgrades existing Phase 2 submissions as version 1. A failed or interrupted send leaves the submission parked or producing for review, since some messages may already have reached Kafka.
 
 The integration suite creates a fresh database schema per case and reads the Kafka offsets written during its run. Run it against a dedicated, idle development stack. It checks six topics, exact key/value order per key, duplicate events, invalid input and delivery failure. The consumer report fixture supplies the expected distinct-key count for the transaction feed. Partner test-table verification remains a pilot gate.
+
+## Phase 3 worker reservations
+
+For this synthetic gateway, each bank/topic assigns contiguous positive versions starting at 1 across business dates. A version can arrive early. Its worker becomes eligible after the preceding version commits. Agree the source sequence with the gateway owner before integration. Repeated keys within a submission stay in source order on one worker.
+
+On the isolated stack, `python3 -m ctms_producer.pipeline.demo --isolated-dev --next tests/fixtures/partner` claims one eligible submission, or reports idle. Use the same immutable staging root on every worker. Database row locks allow another worker to take a different ready submission. PostgreSQL enforces a 60-second pre-send reservation. A worker whose reservation expires must acquire a new token before sending. Once delivery starts, a crash keeps the lane blocked pending sender retirement and delivery reconciliation. This is submission-level ownership. Parallel chunk ownership and the 210-feed completeness gate remain open.
 
 ## GitHub workflow
 

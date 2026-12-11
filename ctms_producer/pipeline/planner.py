@@ -29,14 +29,14 @@ def checked_rows(root, uri, digest, expected):
 
 
 def register(conn, root, event, allowed_banks):
-    """Atomically register a first submission; repeated notifications return its ID."""
+    """Atomically register a versioned submission; repeated notifications return its ID."""
     if not conn.autocommit:
         raise ValueError("supply an autocommit connection for explicit transaction boundaries")
     bank, topic = event["bank_id"], CATEGORIES[event["category"]]
     sid, eid = event["submission_id"], event["event_id"]
     if not all(isinstance(i, str) and i.strip() for i in (sid, eid)):
         raise ValueError("missing event or submission identity")
-    if bank not in allowed_banks or type(event["submission_version"]) is not int or event["submission_version"] != 1:
+    if bank not in allowed_banks or type(event["submission_version"]) is not int or not 1 <= event["submission_version"] <= 2**63 - 1:
         raise ValueError("unknown bank or unsupported submission version")
     day = date.fromisoformat(event["business_date"])
     descriptor = {k: event[k] for k in ("bank_id", "category", "submission_version", "business_date",
@@ -44,7 +44,6 @@ def register(conn, root, event, allowed_banks):
     if type(event["expected_rows"]) is not int or event["expected_rows"] < 0:
         raise ValueError("invalid expected row count")
     with conn.transaction():
-        # The unique bank/topic lane admits one synthetic submission until Phase 3 ordering exists.
         inserted = conn.execute(
             "INSERT INTO submissions(id,bank,topic,business_date,descriptor) VALUES (%s,%s,%s,%s,%s) "
             "ON CONFLICT DO NOTHING RETURNING id", (sid, bank, topic, day, Jsonb(descriptor))).fetchone()
@@ -68,7 +67,7 @@ def register(conn, root, event, allowed_banks):
         else:
             prior = conn.execute("SELECT descriptor FROM submissions WHERE id=%s", (sid,)).fetchone()
             if not prior or prior[0] != descriptor:
-                raise ValueError("conflicting submission or occupied bank/topic lane")
+                raise ValueError("conflicting submission or occupied bank/topic/version")
         conn.execute("INSERT INTO gateway_events VALUES (%s,%s) ON CONFLICT DO NOTHING", (eid, sid))
         prior_event = conn.execute("SELECT submission_id FROM gateway_events WHERE id=%s", (eid,)).fetchone()
         if prior_event != (sid,):

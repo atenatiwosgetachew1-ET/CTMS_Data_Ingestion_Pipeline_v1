@@ -9,8 +9,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     acknowledged bigint NOT NULL DEFAULT 0,
     rejected bigint NOT NULL DEFAULT 0,
     field_issues jsonb NOT NULL DEFAULT '{}',
-    failure text,
-    UNIQUE (bank, topic)
+    failure text
 );
 CREATE TABLE IF NOT EXISTS gateway_events (
     id text PRIMARY KEY,
@@ -39,3 +38,12 @@ CREATE TABLE IF NOT EXISTS transaction_dates (
     stamp text NOT NULL,
     PRIMARY KEY (bank, transaction_id)
 );
+
+-- Existing Phase 2 rows have submission_version=1 in their immutable descriptor.
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS version bigint
+    GENERATED ALWAYS AS ((descriptor->>'submission_version')::bigint) STORED;
+CREATE UNIQUE INDEX IF NOT EXISTS submissions_lane_version
+    ON submissions(bank, topic, version);
+ALTER TABLE submissions DROP CONSTRAINT IF EXISTS submissions_bank_topic_key;
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempt uuid;
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS reserved_until timestamptz;
