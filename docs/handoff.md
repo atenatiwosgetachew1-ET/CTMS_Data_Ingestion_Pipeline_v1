@@ -1,5 +1,7 @@
 # Session handoff · Phase 1
 
+**Phase 1 model assignment.** GPT-6.2 Astra with High reasoning for validation, mapping, serialization and keys. GPT-6.2 Sol with High reasoning for test implementation. See the [model roadmap](../CTMS_AI_Model_Development_Guide.md).
+
 **Next task.** Implement the remaining Phase 1 row validation and JSON serialization against the generated catalog. Exercise missing identities, numeric types, invalid dates, null omission and paired Transaction/Feature timestamps using synthetic records. The Kafka key builder now covers all six topics. Read the provisional partner interfaces in the [architecture checklist](architecture-and-delivery.md) when building the planner or reconciliation.
 
 **Contract comparison.** Sections 2–4 and 9 agree with revision 2 on the six topic names, partition counts, cleanup policies, key order, required identities and per-topic field counts (44, 59, 63, 49, 63, 63). Transaction and Feature both require matching transaction timestamps, including partial updates. Section 3 says the newest Kafka timestamp wins and also describes safe older replays. Ask the consumer owner to distinguish replaying an existing Kafka record from producing the old payload again with a fresh timestamp. Keep the design's version-ordering gate pending that answer. Section 4 calls missing identities quarantine cases and describes an arrival-date fallback for missing transaction timestamps. The producer must reject missing timestamps before send.
