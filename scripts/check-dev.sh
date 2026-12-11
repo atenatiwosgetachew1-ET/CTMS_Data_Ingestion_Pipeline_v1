@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Exercise only the broker inside this project's synthetic Compose environment.
 set -eu -o pipefail
+if [[ $# != 1 || ${1:-} != --isolated-dev ]]; then
+  echo 'This starts Kafka and PostgreSQL. On an isolated development host, run: bash scripts/check-dev.sh --isolated-dev' >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 docker compose up -d --wait
 docker compose exec -T postgres psql -U ctms -d ctms -v ON_ERROR_STOP=1 -c 'SELECT 1'

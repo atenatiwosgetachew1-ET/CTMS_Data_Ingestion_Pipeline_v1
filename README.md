@@ -4,7 +4,9 @@ The producer will deliver bank submissions from the gateway to six existing CTMS
 
 ## Local development
 
-With Docker Engine and Compose v2 supporting `up --wait`, run `bash scripts/check-dev.sh`. This starts a disposable single-broker Kafka environment, creates the six development topics and checks PostgreSQL. Host clients use Kafka at `127.0.0.1:19092` and PostgreSQL at `127.0.0.1:15432`. Use synthetic fixtures. Run `docker compose stop` to release memory after development.
+On the shared LinkX production VM, start with [agent instructions](AGENTS.md) and the [Phase 0 handoff](docs/handoff.md).
+
+On an isolated development machine with Docker Engine and Compose v2 supporting `up --wait`, run `bash scripts/check-dev.sh --isolated-dev`. This starts a disposable single-broker Kafka environment, creates the six development topics and checks PostgreSQL. Host clients use Kafka at `127.0.0.1:19092` and PostgreSQL at `127.0.0.1:15432`. Use synthetic fixtures. Run `docker compose stop` to release memory after development.
 
 ## GitHub workflow
 
