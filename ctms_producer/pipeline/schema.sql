@@ -47,3 +47,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS submissions_lane_version
 ALTER TABLE submissions DROP CONSTRAINT IF EXISTS submissions_bank_topic_key;
 ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempt uuid;
 ALTER TABLE submissions ADD COLUMN IF NOT EXISTS reserved_until timestamptz;
+
+-- Preserve unknown receipt times on rows registered before the feed registry.
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS registered_at timestamptz;
+ALTER TABLE submissions ALTER COLUMN registered_at SET DEFAULT clock_timestamp();
+
+CREATE TABLE IF NOT EXISTS feed_expectations (
+    business_date date NOT NULL,
+    bank text NOT NULL,
+    topic text NOT NULL,
+    deadline timestamptz NOT NULL,
+    PRIMARY KEY (business_date, bank, topic)
+);

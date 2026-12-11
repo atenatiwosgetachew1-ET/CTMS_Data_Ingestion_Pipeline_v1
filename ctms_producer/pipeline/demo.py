@@ -13,7 +13,7 @@ from .worker import process_reserved
 DSN = "postgresql://ctms:synthetic-dev-only@127.0.0.1:15432/ctms"
 BROKER = "127.0.0.1:19092"
 SCHEMA = Path(__file__).with_name("schema.sql")
-BANKS = {"B01"}
+BANKS = tuple(f"B{i:02d}" for i in range(1, 36))
 
 
 def new_producer():

@@ -39,6 +39,17 @@ For this synthetic gateway, each bank/topic assigns contiguous positive versions
 
 On the isolated stack, `python3 -m ctms_producer.pipeline.demo --isolated-dev --next tests/fixtures/partner` claims one eligible submission, or reports idle. Use the same immutable staging root on every worker. Database row locks allow another worker to take a different ready submission. PostgreSQL enforces a 60-second pre-send reservation. A worker whose reservation expires must acquire a new token before sending. Once delivery starts, a crash keeps the lane blocked pending sender retirement and delivery reconciliation. This is submission-level ownership. Parallel chunk ownership and the 210-feed completeness gate remain open.
 
+## Phase 3 daily feed arrivals
+
+On the isolated synthetic stack, schedule the 35 banks and six catalog topics for a business date with an explicit arrival deadline. This example uses UTC. The production timezone and cutoffs require owner confirmation.
+
+```bash
+python3 -m ctms_producer.pipeline.feeds --isolated-dev 2026-11-01 --deadline 2026-11-01T18:30:00+00:00
+python3 -m ctms_producer.pipeline.feeds --isolated-dev 2026-11-01
+```
+
+Both commands print the current 210-row report. Repeating the same schedule is safe. An absent feed moves from `expected` to `missing` at its deadline. A registered empty manifest has a submission ID and zero expected rows. Arrival timeliness uses the first registered submission for that date, while the delivery state and row count follow the highest version. A correction can therefore be pending on a feed that first arrived on time. Historical submissions with insufficient receipt-time evidence report `unknown`.
+
 ## GitHub workflow
 
 Work on a feature branch, run the development check, and open a pull request to main. The Foundation workflow runs the same smoke check on a GitHub runner. Attach the relevant phase gate evidence and obtain human review before merge.

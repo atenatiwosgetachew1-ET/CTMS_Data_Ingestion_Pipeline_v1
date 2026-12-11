@@ -1,5 +1,6 @@
 """Run explicitly against the disposable Compose stack after check-dev.sh."""
 from collections import defaultdict
+from datetime import date, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ from psycopg import sql
 
 from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
+from ctms_producer.pipeline.feeds import daily_report, schedule_day
 from ctms_producer.pipeline.planner import ROOT, TOPICS, register
 from ctms_producer.pipeline.worker import process, process_reserved
 
@@ -46,6 +48,52 @@ class PhaseTwoTest(unittest.TestCase):
         return {**self.event, "event_id": category + "-event", "submission_id": category + "-submission",
                 "category": category, "manifest_uri": manifest_uri, "expected_rows": len(rows),
                 "checksum_sha256": sha256(manifest).hexdigest()}
+
+    def test_daily_feed_arrivals_and_corrections(self):
+        day = date.fromisoformat(self.event["business_date"])
+        tomorrow = day + timedelta(days=1)
+        now = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+        cutoff = now - timedelta(hours=1)
+        with self.assertRaisesRegex(ValueError, "no expectations"):
+            daily_report(self.db, day)
+        with self.assertRaisesRegex(ValueError, "UTC offset"):
+            schedule_day(self.db, day, cutoff.replace(tzinfo=None))
+        schedule_day(self.db, day, cutoff)
+        schedule_day(self.db, day, cutoff)
+        with self.assertRaisesRegex(ValueError, "different deadline"):
+            schedule_day(self.db, day, now)
+        schedule_day(self.db, tomorrow, now + timedelta(days=1))
+
+        topic = "ctms.master.account"
+        empty = {**self.stage(topic, []), "bank_id": "B35"}
+        sid = register(self.db, self.root, empty, BANKS)
+        self.assertTrue(process(self.db, self.root, sid, new_producer(), BANKS))
+        rows = daily_report(self.db, day)
+        self.assertEqual(len(rows), 210)
+        self.assertEqual({(row["bank"], row["topic"]) for row in rows},
+                         {(bank, name) for bank in BANKS for name in TOPICS})
+        arrived, = [row for row in rows if row["arrival_status"] != "missing"]
+        self.assertEqual((arrived["bank"], arrived["topic"], arrived["delivery_state"],
+                          arrived["arrival_status"], arrived["expected_rows"]),
+                         ("B35", topic, "committed", "late", 0))
+        self.assertTrue(all(row["expected_rows"] is None for row in rows if row["arrival_status"] == "missing"))
+        self.assertEqual({row["arrival_status"] for row in daily_report(self.db, tomorrow)}, {"expected"})
+
+        # Reproduce an on-time first receipt followed by a late, nonempty correction.
+        self.db.execute("UPDATE submissions SET registered_at=%s WHERE id=%s", (cutoff, sid))
+        corrected = {**self.stage(topic, [{"bank_id": "B35", "account_number": "A"}]),
+                     "submission_version": 2, "bank_id": "B35", "event_id": "e2", "submission_id": "s2"}
+        register(self.db, self.root, corrected, BANKS)
+        def current_feed():
+            return next(row for row in daily_report(self.db, day) if row["submission_id"] == "s2")
+
+        latest = current_feed()
+        self.assertEqual((latest["arrival_status"], latest["version"], latest["expected_rows"],
+                          latest["delivery_state"]), ("on_time", 2, 1, "pending"))
+        # Pre-registry submissions have no trustworthy arrival timestamp, even after reapplying DDL.
+        self.db.execute("UPDATE submissions SET registered_at=NULL WHERE id=%s", (sid,))
+        self.db.execute(SCHEMA.read_text())
+        self.assertEqual(current_feed()["arrival_status"], "unknown")
 
     def test_one_bank_six_topics(self):
         consumer = Consumer({"bootstrap.servers": BROKER, "group.id": uuid.uuid4().hex,

@@ -1,0 +1,76 @@
+"""Schedule and report daily synthetic feed arrivals on the isolated development stack."""
+import argparse
+from datetime import date, datetime
+import json
+
+import psycopg
+from psycopg.rows import dict_row
+
+from .demo import BANKS, DSN, SCHEMA
+from .planner import TOPICS
+
+
+def schedule_day(conn, day, deadline):
+    if deadline.utcoffset() is None:
+        raise ValueError("deadline requires an explicit UTC offset")
+    with conn.transaction():
+        conn.execute("""
+            INSERT INTO feed_expectations (business_date, bank, topic, deadline)
+            SELECT %s, bank, topic, %s
+            FROM unnest(%s::text[]) AS banks(bank)
+            CROSS JOIN unnest(%s::text[]) AS topics(topic)
+            ORDER BY bank, topic
+            ON CONFLICT DO NOTHING
+        """, (day, deadline, list(BANKS), list(TOPICS)))
+        conflict = conn.execute("""
+            SELECT 1 FROM feed_expectations WHERE business_date=%s AND deadline<>%s LIMIT 1
+        """, (day, deadline)).fetchone()
+        if conflict:
+            raise ValueError("day already scheduled with a different deadline")
+
+
+def daily_report(conn, day):
+    """Return current delivery state and first-arrival timeliness for every expected feed."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            WITH latest AS (
+                SELECT DISTINCT ON (bank, topic) bank, topic, id, version, state,
+                       (descriptor->>'expected_rows')::bigint AS expected_rows,
+                       min(registered_at) OVER feed AS first_known_receipt,
+                       bool_or(registered_at IS NULL) OVER feed AS unknown_receipt
+                FROM submissions WHERE business_date=%s
+                WINDOW feed AS (PARTITION BY bank, topic)
+                ORDER BY bank, topic, version DESC
+            )
+            SELECT e.bank, e.topic, e.business_date, e.deadline, s.id AS submission_id,
+                   s.version, s.state AS delivery_state, s.expected_rows,
+                   CASE WHEN s.id IS NULL AND statement_timestamp() >= e.deadline THEN 'missing'
+                        WHEN s.id IS NULL THEN 'expected'
+                        WHEN s.first_known_receipt <= e.deadline THEN 'on_time'
+                        WHEN s.unknown_receipt THEN 'unknown'
+                        ELSE 'late' END AS arrival_status
+            FROM feed_expectations e LEFT JOIN latest s USING (bank, topic)
+            WHERE e.business_date=%s ORDER BY e.bank, e.topic
+        """, (day, day))
+        rows = cur.fetchall()
+    if not rows:
+        raise ValueError("no expectations scheduled for this business date")
+    return rows
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    parser.add_argument("day", type=date.fromisoformat, help="business date (YYYY-MM-DD)")
+    parser.add_argument("--deadline", type=datetime.fromisoformat,
+                        help="schedule this day's feeds with an offset-qualified arrival deadline")
+    args = parser.parse_args()
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        conn.execute(SCHEMA.read_text())
+        try:
+            if args.deadline is not None:
+                schedule_day(conn, args.day, args.deadline)
+            rows = daily_report(conn, args.day)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(rows, default=lambda value: value.isoformat(), indent=2))
