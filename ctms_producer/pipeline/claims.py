@@ -9,6 +9,11 @@ class Reservation:
     attempt: UUID
 
 
+def ensure_lane(conn, bank, topic):
+    conn.execute("INSERT INTO delivery_lanes (bank,topic) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                 (bank, topic))
+
+
 def reserve(conn, submission_id=None, *, seconds=60):
     """Omit submission_id to let any worker discover ready work across all banks."""
     if not conn.autocommit or type(seconds) is not int or seconds < 1:
@@ -16,16 +21,16 @@ def reserve(conn, submission_id=None, *, seconds=60):
     attempt = uuid4()
     row = conn.execute("""
         WITH candidate AS (
-            SELECT s.id FROM submissions s
+            SELECT s.id FROM submissions s JOIN delivery_lanes lane USING (bank,topic)
             WHERE (%(id)s::text IS NULL OR s.id=%(id)s)
-              AND s.state='pending'
+              AND s.state='pending' AND NOT lane.paused
               AND (s.reserved_until IS NULL OR s.reserved_until <= clock_timestamp())
               AND (s.version=1 OR EXISTS (
                   SELECT 1 FROM submissions prior
                   WHERE prior.bank=s.bank AND prior.topic=s.topic
                     AND prior.version=s.version-1 AND prior.state='committed'))
             ORDER BY s.business_date, s.id
-            LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+            LIMIT 1 FOR UPDATE OF lane,s SKIP LOCKED
         )
         UPDATE submissions s SET attempt=%(token)s,
             reserved_until=clock_timestamp() + %(seconds)s * interval '1 second'

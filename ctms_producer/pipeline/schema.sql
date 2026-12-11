@@ -85,3 +85,23 @@ CREATE TABLE IF NOT EXISTS consumer_feed_results (
     result jsonb NOT NULL,
     PRIMARY KEY (bank, topic, business_date, run_id)
 );
+
+CREATE TABLE IF NOT EXISTS delivery_lanes (
+    bank text NOT NULL,
+    topic text NOT NULL,
+    paused boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (bank, topic)
+);
+INSERT INTO delivery_lanes (bank, topic)
+SELECT DISTINCT bank, topic FROM submissions ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS lane_control_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    bank text NOT NULL,
+    topic text NOT NULL,
+    paused boolean NOT NULL,
+    changed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    database_actor text NOT NULL DEFAULT current_user,
+    reason text,
+    FOREIGN KEY (bank, topic) REFERENCES delivery_lanes
+);

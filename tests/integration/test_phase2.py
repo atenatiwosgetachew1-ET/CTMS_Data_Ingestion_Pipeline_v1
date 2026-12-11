@@ -15,6 +15,7 @@ import psycopg
 from psycopg import sql
 
 from ctms_producer.pipeline.claims import begin_delivery, reserve
+from ctms_producer.pipeline.controls import lane_status, set_paused
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.feeds import daily_report, schedule_day
 from ctms_producer.pipeline.planner import ROOT, TOPICS, register
@@ -378,6 +379,69 @@ class PhaseTwoTest(unittest.TestCase):
         self.assertIsNone(reserve(self.db, other))
         self.assertIsNone(reserve(self.db, "account-v2"))
         self.assertEqual(reserve(self.db).submission_id, sid)
+
+    def operator_connection(self):
+        conn = psycopg.connect(DSN, autocommit=True)
+        self.addCleanup(conn.close)
+        schema = self.db.execute("SELECT current_schema()").fetchone()[0]
+        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        conn.execute("SET statement_timeout='5s'")
+        return conn
+
+    def test_pause_blocks_new_work_and_invalidates_existing_reservations(self):
+        topic = "ctms.master.account"
+        operator = self.operator_connection()
+        self.assertTrue(set_paused(operator, "B01", topic, True, "inspect")["changed"])
+        sid = register(self.db, self.root, self.stage(topic, []), BANKS)
+        self.assertTrue(lane_status(self.db, "B01", topic)["paused"])
+        self.assertIsNone(reserve(self.db, sid))
+        self.assertFalse(set_paused(operator, "B01", topic, True)["changed"])
+        set_paused(operator, "B01", topic, False)
+        old = reserve(self.db, sid)
+        self.assertIsNotNone(old)
+        other = register(self.db, self.root, self.stage(topic, [], bank="B02"), BANKS)
+        with operator.transaction():
+            set_paused(operator, "B01", topic, True)
+            # Discovery skips the lane while the operator still holds its lock.
+            self.assertEqual(reserve(self.db).submission_id, other)
+            self.assertIsNone(reserve(self.db, sid))
+        self.assertIsNone(begin_delivery(self.db, old))
+        self.db.execute(SCHEMA.read_text())
+        self.assertTrue(lane_status(self.db, "B01", topic)["paused"])
+        set_paused(operator, "B01", topic, False, "review complete")
+        self.assertFalse(set_paused(operator, "B01", topic, False)["changed"])
+        self.assertIsNone(begin_delivery(self.db, old))
+        fresh = reserve(self.db, sid)
+        self.assertNotEqual(old.attempt, fresh.attempt)
+        self.assertTrue(process_reserved(self.db, self.root, fresh, new_producer(), BANKS))
+        events = self.db.execute("SELECT paused,reason FROM lane_control_events ORDER BY id").fetchall()
+        self.assertEqual(events, [(True, "inspect"), (False, None), (True, None), (False, "review complete")])
+
+    def test_pause_during_authorized_delivery_drains_only_that_submission(self):
+        topic = "ctms.master.account"
+        row = {"bank_id": "B01", "account_number": "test"}
+        first = register(self.db, self.root, self.stage(topic, [row]), BANKS)
+        second = register(self.db, self.root, self.stage(topic, [row], version=2), BANKS)
+        operator = self.operator_connection()
+        producer = new_producer()
+        seen = []
+
+        class PauseAtSend:
+            poll = producer.poll
+            flush = producer.flush
+
+            def produce(self, *args, **kwargs):
+                seen.append(set_paused(operator, "B01", topic, True))
+                producer.produce(*args, **kwargs)
+
+        self.assertTrue(process(self.db, self.root, first, PauseAtSend(), BANKS))
+        self.assertEqual([s["producing"] for s in seen], [1])
+        self.assertEqual(lane_status(operator, "B01", topic)["producing"], 0)
+        self.assertEqual(self.db.execute("SELECT state,acknowledged FROM submissions WHERE id=%s",
+                                         (first,)).fetchone(), ("committed", 1))
+        self.assertFalse(process(self.db, self.root, second, producer, BANKS))
+        set_paused(operator, "B01", topic, False)
+        self.assertTrue(process(self.db, self.root, second, producer, BANKS))
 
     def test_quarantine_and_registration_conflicts(self):
         event = self.stage("ctms.master.account", [{"bank_id": "B01"}, {"bank_id": "B01", "account_number": "A"}])

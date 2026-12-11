@@ -39,6 +39,19 @@ For this synthetic gateway, each bank/topic assigns contiguous positive versions
 
 On the isolated stack, `python3 -m ctms_producer.pipeline.demo --isolated-dev --next tests/fixtures/partner` claims one eligible submission, or reports idle. Use the same immutable staging root on every worker. Database row locks allow another worker to take a different ready submission. PostgreSQL enforces a 60-second pre-send reservation. A worker whose reservation expires must acquire a new token before sending. Once delivery starts, a crash keeps the lane blocked pending sender retirement and delivery reconciliation. This is submission-level ownership. Parallel chunk ownership and the 210-feed completeness gate remain open.
 
+## Pause and resume a bank/topic
+
+On the isolated development stack, initialize or upgrade the schema before starting workers. The demo also initializes the schema. An operator can then inspect or change one bank/topic while workers are running.
+
+```bash
+docker compose exec -T postgres psql -U ctms -d ctms -v ON_ERROR_STOP=1 < ctms_producer/pipeline/schema.sql
+python3 -m ctms_producer.pipeline.controls --isolated-dev pause B01 ctms.master.account --reason "Review source correction"
+python3 -m ctms_producer.pipeline.controls --isolated-dev status B01 ctms.master.account
+python3 -m ctms_producer.pipeline.controls --isolated-dev resume B01 ctms.master.account
+```
+
+A pause keeps new arrivals registered and pending, blocks new reservations and cancels outstanding pre-send tokens. A submission already authorized to send can finish. The status field `producing` counts authorized submissions, including any awaiting recovery. Resuming allows a fresh reservation under the usual version gate. PostgreSQL records each change of state with its time, database user and optional reason in `lane_control_events`.
+
 ## Phase 3 daily feed arrivals
 
 On the isolated synthetic stack, schedule the 35 banks and six catalog topics for a business date with an explicit arrival deadline. This example uses UTC. The production timezone and cutoffs require owner confirmation.

@@ -6,6 +6,8 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
+from .claims import ensure_lane
+
 ROOT = Path(__file__).resolve().parents[2]
 TOPICS = json.loads((ROOT / "spec/topics.json").read_text())["topics"]
 CATEGORIES = {topic.split(".")[-1]: topic for topic in TOPICS}
@@ -44,6 +46,7 @@ def register(conn, root, event, allowed_banks):
     if type(event["expected_rows"]) is not int or event["expected_rows"] < 0:
         raise ValueError("invalid expected row count")
     with conn.transaction():
+        ensure_lane(conn, bank, topic)
         inserted = conn.execute(
             "INSERT INTO submissions(id,bank,topic,business_date,descriptor) VALUES (%s,%s,%s,%s,%s) "
             "ON CONFLICT DO NOTHING RETURNING id", (sid, bank, topic, day, Jsonb(descriptor))).fetchone()
