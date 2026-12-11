@@ -1,0 +1,83 @@
+# CTMS producer architecture and delivery checklist
+
+**Decision, 11 December 2026.** Use this VM to prove the producer with synthetic data. Give even the first worker the same three external interfaces that later workers will use — a PostgreSQL connection, a durable staging URI and Kafka bootstrap configuration. Adding capacity then means starting another copy of the worker image. The shared services and twice-daily consumers must independently sustain the aggregate rate.
+
+The [producer design, revision 2](../CTMS_Producer_Design_Guide.pdf) defines the data path, ordering rules, resource estimates and acceptance criteria. The [AI development guide](../CTMS_AI_Model_Development_Guide.md) defines the implementation and review workflow. The referenced November 12 producer contract is a separate required input. Obtain its approved revision before generating field specifications.
+
+## Starting envelope
+
+| Resource | Observed on December 11 | Decision |
+|---|---|---|
+| Compute | Ubuntu 24.04.4 LTS, x86-64 KVM, 4 vCPUs, Xeon E5-2680 v4 | Start with one Python 3.12 worker process. Benchmark additional processes separately. |
+| Memory | 7.8 GiB total, 4.8 GiB available at inspection, zero swap | Guide Tier A assumes 16 GB. Cap the development broker at 1 GiB and PostgreSQL at 384 MiB. Start producer buffering at 64 MiB and use streaming record batches. Measure total RSS including native allocations. |
+| Disk | Single 200 GiB virtual disk, root filesystem 193 GiB with 166 GiB available. Guest reports rotational media. | Physical media and sustained IOPS unknown. Keep synthetic fixtures small. At the guide's 100 GB/day staging estimate, three days already exceed this disk. Arrange shared staging before pilot. |
+| Runtime and connectivity | Python 3.12 present. GitHub main reachable. Broker path, throughput, RTT and clock offset unmeasured. | Use CI or a Compose-capable development host for the broker smoke test. Obtain infrastructure measurements before a capacity commitment. |
+
+Start with structured logs and counters. During a representative burst record other services' peak memory, available disk, CPU steal, process RSS, delivery latency and sustained acknowledged rows/s. Reduce batch and queue size if memory or disk pressure grows. A bounded librdkafka queue can still fill during broker outages. Pause reads, poll callbacks and resume only as space returns.
+
+## Data path and ownership
+
+1. **Gateway → planner.** Normalize submissions to an event ID, bank, category, business date, submission ID/version, manifest URI, SHA-256 and expected count. Persist small direct-stream inputs to durable staging before acknowledging receipt. Pin immutable object versions and mapping revisions. In one PostgreSQL transaction deduplicate events, validate submission identity and register ordered chunks. A repeated ID with a different checksum requires investigation.
+2. **Planner → workers.** Store submissions, chunks, attempt tokens, lease expiry, feed expectations and audit events in PostgreSQL 15+. Claim eligible chunks using row locks and SKIP LOCKED. Serialize version admission under a per-bank/topic lock. Split by row group for proven unique keys. For repeated keys group by a stable key hash and preserve source order. Use bounded Polars/PyArrow batches within each chunk. Every worker reads the same manifest by URI.
+3. **Worker → Kafka.** Generate topic-specific rules from contract section 9. Normalize bank-specific dates, validate identities and null tokens, check matching transaction/feature timestamps and quarantine bad rows with a reason and source pointer. Serialize one flat UTF-8 JSON object with orjson. Preserve numeric types, case-sensitive trimmed key components and approved omission semantics. Exclude tombstones, custom timestamps and extra headers. Keep contract functions independent of network and storage.
+4. **Kafka → consumer → reconciliation.** PySpark/Hudi runs at 07:00 and 19:00. Confirm timezone and proposed 06:30/18:30 cutoffs. Track all 210 bank/category feeds per business date, including explicit zero submissions. An absent manifest stays missing after its deadline. Import each identified consumer run once. Compare distinct landed keys per bank/topic/date, invalid dates and rejects against the same reporting window, accounting for updates across chunks. Record discrepancies and keep affected submissions open until explained.
+
+| Existing topic | Key after bank_id and pipe separator | Partitions | Cleanup |
+|---|---|---:|---|
+| ctms.master.account | account_number | 6 | compact |
+| ctms.master.customer_individual | customer_id | 6 | compact |
+| ctms.master.customer_corporate | customer_id | 6 | compact |
+| ctms.fact.transactions | transaction_id | 12 | 7 days |
+| ctms.fact.features | transaction_id | 12 | 7 days |
+| ctms.fact.related_parties | account_number then related_party_id, separated by a pipe | 12 | 7 days |
+
+The consumer team owns production topics and settings. Use confluent-kafka with acks=all, idempotence, murmur2_random, bounded queues and zstd. Configure endpoints and security at deployment. Count successful delivery callbacks per attempt. Move PENDING → LEASED → PRODUCING → COMMITTED only after checksum validation, input accounting (read = sent + quarantined), flush completion, zero unresolved sends and acknowledged = sent. Commit counts and attempt state atomically. VERIFIED requires a matching consumer report.
+
+## Failure boundaries
+
+- PostgreSQL owns leases and uses its own time for expiry. Renew and finalize conditionally on the current attempt token. Lost ownership stops new sends. A database token alone cannot revoke Kafka requests already buffered by a paused or partitioned process.
+- Until the old sender is conclusively terminated and its outstanding deliveries resolved, park the affected bank/topic lane and block retries and newer versions. Retain a manual recovery path for ambiguous delivery. Exercise a suspended sender waking after expiry as a release gate. Kafka idempotence within a producer session permits duplicates across process restarts. Replay only while version ordering remains safe.
+- Preserve immutable manifests through verification and the agreed replay margin. Store quarantined material encrypted with restricted access. Retry transient infrastructure failures with bounded backoff. Park checksum conflicts. Pause on systemic rejects (guide starting threshold 1–2%). Audit operator pauses, corrections and replays as new versions.
+- Use write-scoped topic credentials, encrypted staging and off-node PostgreSQL backups. Redact field values from logs. Restore PostgreSQL and manifests together in isolation, then reconcile acknowledged and landed data before resuming lanes.
+
+## Adding a node
+
+1. Put PostgreSQL and staging behind stable private endpoints reachable from both nodes. A local Compose volume supports synthetic work. Before scale-out, copy fixtures to shared storage, verify checksums and restore control state behind the configured endpoint. Test the loss of the first node before entrusting it with pilot data.
+2. Deploy the same versioned worker image and contract revision with a unique worker ID, service credentials, time synchronization, process limits and the same shared endpoints. A worker discovers eligible work through PostgreSQL. Keep planner/reconciler singleton scheduling or protect each job with database locks.
+3. Start one process. Confirm heartbeats, leases, per-bank fairness, send acknowledgements and consumer reconciliation. Drain by stopping new claims and finishing outstanding callbacks before termination. Test node A dying mid-chunk and node B recovering under the ordering rules.
+4. Measure a fixed synthetic workload at one and two nodes. Let R be sustained acknowledged rows/s per worker at the target payload mix. For volume V and window W seconds, start with ceil(V / (W × R × 0.75)) workers. The 25% reserve is a proposed operating margin. Repeat at target concurrency and include skew, retries and one worker outage.
+5. Guide assumptions of 35 × 11M transactions and one feature each yield about 770M messages/day before other feeds. A four-hour window needs about 53.5k/s and a two-hour window 107k/s. At 1.5 KB/message and 5:1 compression, budget roughly 231 GB/day on the wire and 4.85 TB of seven-day replicated fact data at RF=3 before overhead. Measure actual compression, ingress and consumer drain. The guide's 15k/s per process is a benchmark hypothesis.
+6. Investigate sustained worker CPU above 70%, pending age above 30 minutes or more than two missed cutoff days per week. Add workers when worker capacity limits throughput. At staging utilization above 70% expand storage or shorten verified retention. At PostgreSQL CPU or connection use above 60% inspect queries and pooling. If partition skew, quotas, broker storage, network or consumer lag limits the rate, throttle admission and resolve that constraint with its owner. Additional workers cannot provide database high availability or shorten a saturated consumer run.
+
+## Phase checklist
+
+Weeks follow design section 17 and assume one to two engineers. Record commit, fixture revision, deployment shape, measured results and reviewer for each exit gate. Overlapping weeks depend on the preceding evidence.
+
+- [ ] **0 · Weeks 1–2 · Align and bootstrap.** Platform owner runs the Compose smoke check. Consumer owner supplies the contract, authorized bank list, timestamp type, replay semantics, field clearing rules, report sample, timezone, drain budget and test-table access. Gateway owner confirms hand-off, checksums, date conventions, version sequencing and zero-feed semantics. Infrastructure confirms staging, ACLs, broker quota and available disk. Exit with generated specs loading, six local topics verified and decisions recorded.
+- [ ] **1 · Weeks 2–4 · Validate the contract.** Build pure validator, key builder and serializer. Run golden and property tests across all six topics including null tokens, quoted numerics, invalid dates, casing and related-party composite keys. Record one-process RSS and rows/s. Exit with clean fixtures passing and each deliberate violation classified.
+- [ ] **2 · Weeks 4–6 · Deliver one synthetic bank.** Implement hand-off and one worker through a test broker. Inject duplicate events, corrupt input and delivery failure. Exit with consumer test-table evidence of expected distinct keys, zero invalid dates and zero unexpected rejects.
+- [ ] **3 · Weeks 6–9 · Prove control and completeness.** Implement durable leases, version gates, replay, pause, deadlines and report import. Simulate 210 feeds including late, missing, corrected and empty cases. Exit after crash/retry, stale-sender and repeated-key tests preserve the newest value and every feed has the expected reconciliation status.
+- [ ] **4 · Weeks 9–11 · Qualify scale.** Run the two-node drill and representative peak load on a test cluster. Exercise worker, database, broker and consumer interruptions, queue saturation and clock skew. Exit with measured worker count, recovery time, broker headroom, agreed production window and zero unexplained loss or order reversals.
+- [ ] **5 · Weeks 11–13 · Pilot.** With approval, select 2–3 banks spanning size and format variation. Run alongside existing processing for at least a week. Exit with daily reconciliation, reviewed rejection reports and operations acceptance.
+- [ ] **6 · Weeks 13–18 · Onboard waves.** Add 5–8 banks per wave, profile mappings and cutoff performance. Require three consecutive green reconciliation days before the next wave. Exit with all 35 banks and six categories reporting against agreed deadlines.
+- [ ] **7 · Weeks 14–19 · Coordinate historical loads.** Obtain consumer approval for chronological slices and handling of keys already updated by live traffic. Reserve live capacity, throttle below measured drain and stop if retention headroom falls below the agreed margin. Exit each slice only after consumer verification.
+- [ ] **8 · Weeks 18–20 · Hand over.** Drill database/staging restore, rollback and operator pause/resume. Agree recovery time and acceptable data loss with operations and test against both. Finalize dashboards, on-call ownership, secret rotation and capacity records. Exit on signed operational acceptance.
+
+## Development and review
+
+Use the AI guide's Astra High profile for architecture, contract correctness, partitioning and recovery. Use Sol Medium for bounded implementation, CI and documentation, and Sol High for multi-component tests. Escalate unresolved stale-worker, replay and security reviews to Astra Extra High or the available equivalent. Keep synthetic fixtures in feature branches. Attach test results and an independent diff review to each PR. Human owners approve contract changes, migrations, pilot access and backfill.
+
+## Evidence still needed from the node owner
+
+During a representative ingestion window capture the following read-only observations. Record the shared service metrics alongside the worker measurements. Confirm storage and network service levels with the VM provider because the guest sees virtual devices.
+
+```bash
+free -h
+vmstat 1 10
+df -h .
+ip -s link
+timedatectl status
+docker compose version
+```
+
+For the capacity decision, also record peak staging bytes, acknowledged rows/s and consumer drain per run from the synthetic benchmark. Idle machine inventory cannot supply those figures.
