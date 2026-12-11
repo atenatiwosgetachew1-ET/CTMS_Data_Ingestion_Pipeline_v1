@@ -6,7 +6,20 @@ if [[ $# != 1 || ${1:-} != --isolated-dev ]]; then
   exit 2
 fi
 cd "$(dirname "$0")/.."
-docker compose up -d --wait
+for attempt in 1 2 3; do
+  if docker compose pull --policy missing; then
+    break
+  else
+    pull_status=$?
+  fi
+  if (( attempt == 3 )); then
+    exit "$pull_status"
+  fi
+  delay=$((attempt * 10))
+  echo "Image pull failed on attempt $attempt of 3. Retrying in ${delay}s." >&2
+  sleep "$delay"
+done
+docker compose up -d --wait --pull never
 docker compose exec -T postgres psql -U ctms -d ctms -v ON_ERROR_STOP=1 -c 'SELECT 1'
 topics() {
   docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 "$@"
