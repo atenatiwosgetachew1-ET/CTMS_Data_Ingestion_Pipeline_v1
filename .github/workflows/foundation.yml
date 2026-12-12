@@ -52,6 +52,13 @@ jobs:
           "${worker[@]}" node-b /stage "$run_id" | tee recovery-results.json
           echo '### Checkpoint recovery on one host with two worker containers' >> "$GITHUB_STEP_SUMMARY"
           cat recovery-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Interrupt the isolated Kafka broker and verify ordered recovery
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          python3 -m benchmarks.broker_interruption --isolated-dev | tee broker-interruption-results.json
+          echo '### Kafka broker interruption and recovery' >> "$GITHUB_STEP_SUMMARY"
+          cat broker-interruption-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()

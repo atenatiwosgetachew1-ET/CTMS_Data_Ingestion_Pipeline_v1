@@ -23,10 +23,10 @@ TOPIC = "ctms.fact.transactions"
 LOSS_EXIT = 75
 
 
-def stage(root, sid):
+def stage(root, sid, amounts=(12500, 12000)):
     root.mkdir()
     chunks = []
-    for ordinal, amount in enumerate((12500, 12000)):
+    for ordinal, amount in enumerate(amounts):
         row = dict(bank_id="B01", transaction_id=sid, transaction_amount=amount,
                    transaction_date_time="2026-11-01T14:22:05Z")
         payload = json.dumps(row).encode() + b"\n"
@@ -37,7 +37,7 @@ def stage(root, sid):
     (root / "manifest.json").write_bytes(manifest)
     return dict(bank_id="B01", category="transactions", business_date="2026-11-01", event_id=sid,
                 submission_id=sid, submission_version=1, manifest_uri="manifest.json",
-                expected_rows=2, checksum_sha256=sha256(manifest).hexdigest())
+                expected_rows=len(amounts), checksum_sha256=sha256(manifest).hexdigest())
 
 
 def consumer(broker):
@@ -45,8 +45,7 @@ def consumer(broker):
                      "enable.auto.commit": False, "allow.auto.create.topics": False})
 
 
-def node_a(conn, root, sid, broker):
-    event = stage(root, sid)
+def snapshot_offsets(root, broker):
     with closing(consumer(broker)) as reader:
         topic = reader.list_topics(TOPIC, timeout=10).topics[TOPIC]
         if topic.error or not topic.partitions:
@@ -54,6 +53,11 @@ def node_a(conn, root, sid, broker):
         offsets = {pid: reader.get_watermark_offsets(TopicPartition(TOPIC, pid), timeout=10)[1]
                    for pid in topic.partitions}
     (root / "offsets.json").write_text(json.dumps(offsets))
+
+
+def node_a(conn, root, sid, broker):
+    event = stage(root, sid)
+    snapshot_offsets(root, broker)
     register(conn, root, event, BANKS)
     conn.execute("CREATE TABLE drill_loss (lost_at timestamptz NOT NULL, attempt uuid NOT NULL)")
 
@@ -70,7 +74,7 @@ def node_a(conn, root, sid, broker):
     raise RuntimeError("node A did not reach the planned interruption")
 
 
-def readback(root, sid, broker):
+def readback(root, sid, broker, expected_amounts=(12500, 12000)):
     starts = json.loads((root / "offsets.json").read_text())
     records = []
     key = f"B01|{sid}".encode()
@@ -78,8 +82,8 @@ def readback(root, sid, broker):
         for pid, start in starts.items():
             partition = TopicPartition(TOPIC, int(pid), start)
             low, end = reader.get_watermark_offsets(partition, timeout=10)
-            if start < low:
-                raise RuntimeError("drill offsets have expired")
+            if not low <= start <= end:
+                raise RuntimeError("recorded drill offset is outside the current broker window")
             if start == end:
                 continue
             reader.assign([partition])
@@ -95,7 +99,7 @@ def readback(root, sid, broker):
                 if message.offset() < end and message.key() == key:
                     records.append((message.partition(), json.loads(message.value())["transaction_amount"]))
                 start = message.offset() + 1
-    if [amount for _, amount in records] != [12500, 12000] or len({pid for pid, _ in records}) != 1:
+    if tuple(amount for _, amount in records) != expected_amounts or len({pid for pid, _ in records}) != 1:
         raise RuntimeError(f"unexpected Kafka records for the drill key: {records}")
     return records
 

@@ -29,6 +29,12 @@ The summary reports registration time (including checksum verification), aggrega
 
 ## Local development
 
+### Kafka broker interruption drill
+
+On the isolated CTMS Compose stack, run `python3 -m benchmarks.broker_interruption --isolated-dev`. This stops the stack's Kafka service after the first chunk commits and keeps PostgreSQL running. The sender must exit with its second chunk parked. Both the original submission and its correction must remain unavailable for automatic delivery.
+
+The drill restarts the same broker container, checks the run's Kafka offsets for the single acknowledged update, and releases the parked attempt only after the sender has exited and the failed update is confirmed absent. It then retries chunk 1 and delivers the correction. The Foundation summary records the partition, the observed sequence (12500, 12000, 777) and elapsed time from the broker restart request through the final commit. The distinct-host worker drill is scheduled with the future worker rollout.
+
 ### Run the checkpoint recovery drill on two development hosts
 
 Use the same revision on both hosts with the project dependencies installed, a common writable staging directory and a disposable PostgreSQL database and Kafka cluster reachable from both. Set `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER` on both hosts to the shared development endpoints. Provision the synthetic topics first. The broker must advertise a listener reachable from both hosts. Foundation rehearses the same drill using two sequential containers, a shared staging mount and the loopback Compose services on one Linux runner.
