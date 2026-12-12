@@ -1,8 +1,10 @@
-"""Measure one checkpointing worker on the disposable loopback PostgreSQL/Kafka stack."""
+"""Compare checkpointing workers on the disposable loopback PostgreSQL/Kafka stack."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from hashlib import sha256
 from itertools import islice
 import json
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, process_time
@@ -44,17 +46,34 @@ def stage_inputs(root):
     return events
 
 
-def measure(conn, root, events):
-    producer = new_producer()
+def deliver(schema, root, submissions):
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        producer = new_producer()
+        started = monotonic()
+        cpu_start = process_time()
+        for sid in submissions:
+            if not process(conn, root, sid, producer, BANKS):
+                raise RuntimeError(f"worker could not finish {sid}")
+        return started, monotonic(), process_time() - cpu_start
+
+
+def measure(conn, schema, root, events, workers):
+    # Keep each bank's Transaction and Feature submissions on the same worker in source order.
+    worker_by_bank = {bank: index % workers for index, bank in enumerate(TRIAL_BANKS)}
+    batches = [[] for _ in range(workers)]
     started = monotonic()
-    submissions = [register(conn, root, event, BANKS) for event in events]
-    worker_started = monotonic()
-    cpu_start = process_time()
-    for sid in submissions:
-        if not process(conn, root, sid, producer, BANKS):
-            raise RuntimeError(f"worker could not finish {sid}")
-    finished = monotonic()
-    cpu_seconds = process_time() - cpu_start
+    for event in events:
+        sid = register(conn, root, event, BANKS)
+        batches[worker_by_bank[event["bank_id"]]].append(sid)
+    registered = monotonic()
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        tasks = [pool.submit(deliver, schema, root, batch) for batch in batches]
+        starts, finishes, cpu_times = zip(*(task.result() for task in tasks))
+    worker_seconds = max(finishes) - min(starts)
+    overlap_seconds = min(finishes) - max(starts) if workers > 1 else None
+    if overlap_seconds is not None and overlap_seconds <= 0:
+        raise RuntimeError("the two workers did not overlap")
 
     completed, acknowledged = conn.execute("""
         SELECT count(*), sum(acknowledged) FROM submissions
@@ -70,31 +89,34 @@ def measure(conn, root, events):
     if (completed, acknowledged, receipts) != (expected_feeds, expected_feeds * ROWS_PER_FEED, expected_chunks):
         raise RuntimeError(f"unexpected committed feeds, acknowledgements or receipts: {completed}, {acknowledged}, {receipts}")
     acknowledged = int(acknowledged)
-    return dict(workers=1, banks=TRIAL_BANKS, topics=list(TOPICS), rows_per_feed=ROWS_PER_FEED,
+    return dict(workers=workers, banks=TRIAL_BANKS, topics=list(TOPICS), rows_per_feed=ROWS_PER_FEED,
                 rows_per_chunk=ROWS_PER_CHUNK, global_limit_per_second=GLOBAL_RATE, bank_limit_per_second=None,
                 committed_feeds=completed, verified_chunk_receipts=receipts, acknowledged=acknowledged,
-                registration_seconds=worker_started - started, worker_seconds=finished - worker_started,
-                worker_cpu_seconds=cpu_seconds, worker_messages_per_second=acknowledged / (finished - worker_started),
-                registration_and_delivery_messages_per_second=acknowledged / (finished - started))
+                feeds_per_worker=[len(batch) for batch in batches], registration_seconds=registered - started,
+                worker_seconds=worker_seconds, worker_overlap_seconds=overlap_seconds,
+                worker_cpu_seconds=sum(cpu_times), worker_messages_per_second=acknowledged / worker_seconds,
+                registration_and_delivery_messages_per_second=acknowledged / (max(finishes) - started))
 
 
-def run():
+def run(workers):
     with TemporaryDirectory() as tmp, psycopg.connect(DSN, autocommit=True) as conn:
         root = Path(tmp)
         events = stage_inputs(root)
-        schema = sql.Identifier("phase4_" + uuid4().hex)
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+        schema = "phase4_" + uuid4().hex
+        identifier = sql.Identifier(schema)
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
         try:
-            conn.execute(sql.SQL("SET search_path TO {}").format(schema))
+            conn.execute(sql.SQL("SET search_path TO {}").format(identifier))
             conn.execute(SCHEMA.read_text())
             configure_limit(conn, "global", GLOBAL_RATE)
-            return measure(conn, root, events)
+            return measure(conn, schema, root, events, workers)
         finally:
-            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isolated-dev", action="store_true", required=True)
-    parser.parse_args()
-    print(json.dumps(run(), indent=2))
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    args = parser.parse_args()
+    print(json.dumps(run(args.workers), indent=2))

@@ -2,11 +2,11 @@
 
 The producer will deliver bank submissions from the gateway to six existing CTMS Kafka topics and reconcile delivery with the PySpark/Hudi consumers. Start with the [architecture and phased delivery checklist](docs/architecture-and-delivery.md).
 
-## Phase 4 single-worker baseline
+## Phase 4 worker comparison
 
-On the isolated development stack, run `python3 -m benchmarks.phase4 --isolated-dev`. Foundation runs the same trial after the direct Kafka benchmark. It stages 24,576 full-width synthetic rows from B01–B04 across all six topics, with 1,024 rows per submission and 512 per chunk. The global limiter is set to 15,000 messages/s and bank rates are unlimited. Each run uses a fresh PostgreSQL schema and temporary staging directory.
+On the isolated development stack, run `python3 -m benchmarks.phase4 --isolated-dev` for one worker or add `--workers 2` for two worker processes on the same host. Foundation runs both trials after the direct Kafka benchmark. Each trial stages 24,576 full-width synthetic rows from B01–B04 across all six topics, with 1,024 rows per submission and 512 per chunk. Each worker handles whole banks so Transaction submissions finish before their corresponding Feature submissions. The workers share a global limit of 15,000 messages/s and bank rates are unlimited. Each trial uses a fresh PostgreSQL schema and temporary staging directory.
 
-The summary reports registration time (including checksum verification), worker time and CPU seconds, and both worker-only and registration-through-delivery acknowledgement rates. The worker timer covers reservation, rereading staged chunks, rate admission, Kafka delivery and PostgreSQL checkpoints. Fixture generation and schema setup precede both timers. Success requires 24 committed submissions, 48 matching chunk receipts, 24,576 acknowledged rows, zero rejections and zero field diagnostics. These measurements cover a single worker on the disposable broker. Consumer drain and two-node scaling have separate Phase 4 gates.
+The summary reports registration time (including checksum verification), aggregate worker CPU seconds, time with both workers active, and acknowledgement rates. The worker rate uses the interval from the first worker starting delivery to the last worker finishing. The registration-through-delivery rate also includes starting the worker processes. Fixture generation and schema setup precede both timers. Each trial requires 24 committed submissions, 48 matching chunk receipts, 24,576 acknowledged rows, zero rejections and zero field diagnostics. The two-worker trial also checks that their delivery intervals overlap. Consumer drain and two-node scaling have separate Phase 4 gates.
 
 ## Local development
 

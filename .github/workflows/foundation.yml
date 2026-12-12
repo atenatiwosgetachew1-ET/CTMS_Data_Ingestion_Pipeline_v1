@@ -28,8 +28,14 @@ jobs:
         run: |
           set -o pipefail
           python3 -m benchmarks.phase4 --isolated-dev | tee phase4-results.json
-          echo '### Phase 4 checkpointing worker' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Phase 4 single checkpointing worker' >> "$GITHUB_STEP_SUMMARY"
           cat phase4-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure Phase 4 two-worker staged delivery
+        run: |
+          set -o pipefail
+          python3 -m benchmarks.phase4 --isolated-dev --workers 2 | tee phase4-two-workers-results.json
+          echo '### Phase 4 two checkpointing workers' >> "$GITHUB_STEP_SUMMARY"
+          cat phase4-two-workers-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
