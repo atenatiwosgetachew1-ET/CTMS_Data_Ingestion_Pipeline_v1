@@ -16,8 +16,8 @@ SCHEMA = Path(__file__).with_name("schema.sql")
 BANKS = tuple(f"B{i:02d}" for i in range(1, 36))
 
 
-def new_producer():
-    return Producer({"bootstrap.servers": BROKER, "enable.idempotence": True, "acks": "all",
+def new_producer(broker=BROKER):
+    return Producer({"bootstrap.servers": broker, "enable.idempotence": True, "acks": "all",
                      "partitioner": "murmur2_random", "allow.auto.create.topics": False,
                      "compression.type": "zstd", "message.timeout.ms": 15000})
 

@@ -36,6 +36,22 @@ jobs:
           python3 -m benchmarks.phase4 --isolated-dev --workers 2 | tee phase4-two-workers-results.json
           echo '### Phase 4 two checkpointing workers' >> "$GITHUB_STEP_SUMMARY"
           cat phase4-two-workers-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Rehearse checkpoint recovery in two worker containers
+        run: |
+          set -euo pipefail
+          docker build -f benchmarks/recovery.Dockerfile -t ctms-recovery .
+          staging=$(mktemp -d "$RUNNER_TEMP/ctms-recovery.XXXXXX")
+          run_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+          worker=(docker run --rm --network host --user "$(id -u):$(id -g)" -v "$staging:/stage" ctms-recovery --isolated-dev)
+          loss_status=0
+          "${worker[@]}" node-a /stage "$run_id" || loss_status=$?
+          if [[ "$loss_status" != 75 ]]; then
+            echo "Expected node A to exit at the checkpoint with status 75, got $loss_status" >&2
+            exit 1
+          fi
+          "${worker[@]}" node-b /stage "$run_id" | tee recovery-results.json
+          echo '### Checkpoint recovery on one host with two worker containers' >> "$GITHUB_STEP_SUMMARY"
+          cat recovery-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()

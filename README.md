@@ -29,6 +29,24 @@ The summary reports registration time (including checksum verification), aggrega
 
 ## Local development
 
+### Run the checkpoint recovery drill on two development hosts
+
+Use the same revision on both hosts with the project dependencies installed, a common writable staging directory and a disposable PostgreSQL database and Kafka cluster reachable from both. Set `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER` on both hosts to the shared development endpoints. Provision the synthetic topics first. The broker must advertise a listener reachable from both hosts. Foundation rehearses the same drill using two sequential containers, a shared staging mount and the loopback Compose services on one Linux runner.
+
+Generate a fresh UUID with `python3 -c 'import uuid; print(uuid.uuid4())'` and set `DRILL_ID` to that value on both hosts. On host A run
+
+```bash
+python3 -m benchmarks.recovery --isolated-dev node-a /mnt/ctms-dev-stage "$DRILL_ID"
+```
+
+Host A exits with status 75 after verifying the bytes of chunk 1, while it still holds the pre-send reservation. Chunk 0 already has a durable receipt. Once that worker has exited, run the replacement on host B
+
+```bash
+python3 -m benchmarks.recovery --isolated-dev node-b /mnt/ctms-dev-stage "$DRILL_ID"
+```
+
+The replacement waits for PostgreSQL's ordinary reservation expiry, claims a fresh attempt, and checks that its receipt starts at ordinal 1. It reads the Kafka offset window for the run's unique key and checks that 12500 and 12000 each arrived once in that order on one partition. Recovery seconds use the database clock from the loss marker to the replacement's final checkpoint, including any delay starting host B. A successful run removes its private database schema. The staging files remain under the run UUID for inspection. Retain the result with the host identities for the two-node gate. Loss after Kafka acceptance and before its database receipt follows the ambiguous-delivery recovery procedure below.
+
 On the shared LinkX production VM, start with [agent instructions](AGENTS.md) and the [session handoff](docs/handoff.md).
 
 On an isolated development machine with Docker Engine and Compose v2 supporting `up --wait`, run `bash scripts/check-dev.sh --isolated-dev`. This starts a disposable single-broker Kafka environment, creates the six development topics and checks PostgreSQL. Host clients use Kafka at `127.0.0.1:19092` and PostgreSQL at `127.0.0.1:15432`. Use synthetic fixtures. Run `docker compose stop` to release memory after development.
