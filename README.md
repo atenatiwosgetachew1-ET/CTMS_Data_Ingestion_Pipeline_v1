@@ -2,6 +2,12 @@
 
 The producer will deliver bank submissions from the gateway to six existing CTMS Kafka topics and reconcile delivery with the PySpark/Hudi consumers. Start with the [architecture and phased delivery checklist](docs/architecture-and-delivery.md).
 
+## Phase 4 single-worker baseline
+
+On the isolated development stack, run `python3 -m benchmarks.phase4 --isolated-dev`. Foundation runs the same trial after the direct Kafka benchmark. It stages 24,576 full-width synthetic rows from B01–B04 across all six topics, with 1,024 rows per submission and 512 per chunk. The global limiter is set to 15,000 messages/s and bank rates are unlimited. Each run uses a fresh PostgreSQL schema and temporary staging directory.
+
+The summary reports registration time (including checksum verification), worker time and CPU seconds, and both worker-only and registration-through-delivery acknowledgement rates. The worker timer covers reservation, rereading staged chunks, rate admission, Kafka delivery and PostgreSQL checkpoints. Fixture generation and schema setup precede both timers. Success requires 24 committed submissions, 48 matching chunk receipts, 24,576 acknowledged rows, zero rejections and zero field diagnostics. These measurements cover a single worker on the disposable broker. Consumer drain and two-node scaling have separate Phase 4 gates.
+
 ## Local development
 
 On the shared LinkX production VM, start with [agent instructions](AGENTS.md) and the [session handoff](docs/handoff.md).

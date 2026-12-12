@@ -22,7 +22,14 @@ jobs:
         run: |
           set -o pipefail
           python3 -m benchmarks.phase1 --isolated-dev | tee phase1-results.json
+          echo '### Phase 1 direct Kafka producer' >> "$GITHUB_STEP_SUMMARY"
           cat phase1-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure Phase 4 single-worker staged delivery
+        run: |
+          set -o pipefail
+          python3 -m benchmarks.phase4 --isolated-dev | tee phase4-results.json
+          echo '### Phase 4 checkpointing worker' >> "$GITHUB_STEP_SUMMARY"
+          cat phase4-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
