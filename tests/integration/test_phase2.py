@@ -429,23 +429,40 @@ class PhaseTwoTest(unittest.TestCase):
 
     def test_version_order_expiry_and_stale_sender(self):
         sid = self.event["submission_id"]
-        correction = {**self.event, "submission_id": sid + "-v2", "event_id": "correction", "submission_version": 2}
+        topic = "ctms.fact.transactions"
+        corrected_row = json.loads((self.root / "transactions.jsonl").read_text().splitlines()[-1])
+        corrected_row["transaction_amount"] = 777
+        correction = self.stage(topic, [corrected_row], version=2)
         second = register(self.db, self.root, correction, BANKS)
         self.assertIsNone(reserve(self.db, second))  # v1 has not arrived.
         register(self.db, self.root, self.event, BANKS)
         first = reserve(self.db)
         self.assertEqual(first.submission_id, sid)
         self.assertIsNone(reserve(self.db, sid))
-        self.db.execute("UPDATE submissions SET reserved_until=clock_timestamp() WHERE id=%s", (sid,))
-        self.assertIsNone(begin_delivery(self.db, first))
-        replacement = reserve(self.db, sid)
-        self.assertNotEqual(first.attempt, replacement.attempt)
-        producer = new_producer()
+        reader = self.open_readback()
+        other = self.operator_connection()
+        producer, replacement_producer = new_producer(), new_producer()
+
+        def authorize_after_takeover(conn, reservation):
+            if reservation == first:
+                # The first worker has staged v1 rows in memory. Hold it here while
+                # a separate sender finishes the expired reservation's work and v2.
+                other.execute("UPDATE submissions SET reserved_until=clock_timestamp() WHERE id=%s", (sid,))
+                self.assertIsNone(begin_delivery(conn, first))
+                replacement = reserve(other, sid)
+                self.assertNotEqual(first.attempt, replacement.attempt)
+                self.assertTrue(process_reserved(other, self.root, replacement, replacement_producer, BANKS))
+                self.assertTrue(process(other, self.root, second, replacement_producer, BANKS))
+                self.assertFalse(process_reserved(other, self.root, replacement, replacement_producer, BANKS))
+            return begin_delivery(conn, reservation)
+
+        with patch("ctms_producer.pipeline.worker.begin_delivery", side_effect=authorize_after_takeover):
+            self.assertFalse(process_reserved(self.db, self.root, first, producer, BANKS))
         self.assertFalse(process_reserved(self.db, self.root, first, producer, BANKS))
-        self.assertTrue(process_reserved(self.db, self.root, replacement, producer, BANKS))
-        self.assertTrue(process(self.db, self.root, second, producer, BANKS))
         self.assertIsNone(reserve(self.db, sid))
-        self.assertFalse(process_reserved(self.db, self.root, replacement, producer, BANKS))
+        self.assertEqual(producer.flush(30), 0)
+        observed = self.read_deliveries(*reader)[topic, "B01|T-001"]
+        self.assertEqual([row["transaction_amount"] for row in observed], [12500, 12000, 777])
 
     def test_busy_lane_and_concurrent_discovery(self):
         sid = register(self.db, self.root, self.event, BANKS)
