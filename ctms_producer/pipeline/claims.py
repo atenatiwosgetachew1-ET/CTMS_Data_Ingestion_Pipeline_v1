@@ -11,8 +11,11 @@ class Reservation:
 
 
 def ensure_lane(conn, bank, topic):
-    conn.execute("INSERT INTO delivery_lanes (bank,topic) VALUES (%s,%s) ON CONFLICT DO NOTHING",
-                 (bank, topic))
+    conn.execute("""
+        INSERT INTO delivery_lanes (bank,topic)
+        SELECT * FROM (VALUES ('*','*'), ('*',%(topic)s), (%(bank)s,'*'), (%(bank)s,%(topic)s)) scopes(bank,topic)
+        ORDER BY bank,topic ON CONFLICT DO NOTHING
+    """, {"bank": bank, "topic": topic})
 
 
 def reserve(conn, submission_id=None, *, seconds=60):
@@ -23,8 +26,12 @@ def reserve(conn, submission_id=None, *, seconds=60):
     row = conn.execute("""
         WITH candidate AS (
             SELECT s.id FROM submissions s JOIN delivery_lanes lane USING (bank,topic)
+            JOIN delivery_lanes all_lanes ON all_lanes.bank='*' AND all_lanes.topic='*'
+            JOIN delivery_lanes bank_scope ON bank_scope.bank=s.bank AND bank_scope.topic='*'
+            JOIN delivery_lanes topic_scope ON topic_scope.bank='*' AND topic_scope.topic=s.topic
             WHERE (%(id)s::text IS NULL OR s.id=%(id)s)
               AND s.state='pending' AND NOT lane.paused
+              AND NOT (all_lanes.paused OR bank_scope.paused OR topic_scope.paused)
               AND (s.reserved_until IS NULL OR s.reserved_until <= clock_timestamp())
               AND (s.version=1 OR EXISTS (
                   SELECT 1 FROM submissions prior
@@ -32,6 +39,7 @@ def reserve(conn, submission_id=None, *, seconds=60):
                     AND prior.version=s.version-1 AND prior.state='committed'))
             ORDER BY s.business_date, s.id
             LIMIT 1 FOR UPDATE OF lane,s SKIP LOCKED
+                    FOR SHARE OF all_lanes,bank_scope,topic_scope SKIP LOCKED
         )
         UPDATE submissions s SET attempt=%(token)s,
             reserved_until=clock_timestamp() + %(seconds)s * interval '1 second'

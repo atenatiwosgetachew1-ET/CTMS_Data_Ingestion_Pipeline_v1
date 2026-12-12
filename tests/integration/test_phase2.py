@@ -577,6 +577,67 @@ class PhaseTwoTest(unittest.TestCase):
         events = self.db.execute("SELECT paused,reason FROM lane_control_events ORDER BY id").fetchall()
         self.assertEqual(events, [(True, "inspect"), (False, None), (True, None), (False, "review complete")])
 
+    def test_overlapping_pauses_cover_future_lanes_and_survive_resume(self):
+        account = "ctms.master.account"
+        other_topic = "ctms.master.customer_individual"
+        operator = self.operator_connection()
+        first = register(self.db, self.root, self.stage(account, []), BANKS)
+        stale = reserve(self.db, first)
+        self.assertIsNotNone(stale)
+        set_paused(operator, None, None, True)
+        set_paused(operator, "B01", None, True)
+        set_paused(operator, None, account, True)
+        set_paused(operator, "B01", account, True)
+        self.assertFalse(set_paused(operator, None, account, True)["changed"])
+
+        # All three lanes first register while the global pause is active.
+        bank_only = register(self.db, self.root, self.stage(other_topic, []), BANKS)
+        topic_only = register(self.db, self.root, self.stage(account, [], bank="B02"), BANKS)
+        unaffected = register(self.db, self.root, self.stage(other_topic, [], bank="B02"), BANKS)
+        self.assertIsNone(reserve(self.db))
+        self.assertIsNone(begin_delivery(self.db, stale))
+        self.db.execute(SCHEMA.read_text())
+        state = set_paused(operator, "B01", account, False)
+        self.assertTrue(state["paused"])
+        self.assertFalse(state["scope_paused"])
+        self.assertCountEqual(state["active_pauses"], [["*", "*"], ["B01", "*"], ["*", account]])
+        set_paused(operator, None, None, False)
+        self.assertEqual(reserve(self.db).submission_id, unaffected)
+        self.assertIsNone(reserve(self.db))
+        set_paused(operator, None, account, False)
+        self.assertEqual(reserve(self.db).submission_id, topic_only)
+        self.assertIsNone(reserve(self.db, first))
+        self.assertIsNone(reserve(self.db, bank_only))
+        set_paused(operator, "B01", None, False)
+        self.assertIsNone(begin_delivery(self.db, stale))
+        self.assertIsNotNone(reserve(self.db, bank_only))
+        fresh = reserve(self.db, first)
+        self.assertNotEqual(fresh.attempt, stale.attempt)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lane_control_events").fetchone()[0], 8)
+
+    def test_topic_pause_in_progress_skips_only_matching_work(self):
+        topic = "ctms.master.account"
+        account = register(self.db, self.root, self.stage(topic, []), BANKS)
+        other = register(self.db, self.root, self.stage("ctms.master.customer_individual", []), BANKS)
+        operator = self.operator_connection()
+        with operator.transaction():
+            set_paused(operator, None, topic, True)
+            self.assertIsNone(reserve(self.db, account))
+            self.assertEqual(reserve(self.db).submission_id, other)
+        self.assertIsNone(reserve(self.db, account))
+
+    def test_upgrade_preserves_preexisting_lane_pause(self):
+        topic = "ctms.master.account"
+        sid = register(self.db, self.root, self.stage(topic, []), BANKS)
+        set_paused(self.db, "B01", topic, True)
+        # Reproduce the pre-upgrade layout: only individual lane rows and their audit entries.
+        self.db.execute("DELETE FROM delivery_lanes WHERE bank='*' OR topic='*'")
+        self.db.execute(SCHEMA.read_text())
+        self.assertIsNone(reserve(self.db, sid))
+        self.assertEqual(lane_status(self.db, "B01", topic)["active_pauses"], [["B01", topic]])
+        set_paused(self.db, "B01", topic, False)
+        self.assertIsNotNone(reserve(self.db, sid))
+
     def test_pause_during_authorized_delivery_drains_only_that_submission(self):
         topic = "ctms.master.account"
         row = {"bank_id": "B01", "account_number": "test"}
@@ -592,15 +653,18 @@ class PhaseTwoTest(unittest.TestCase):
 
             def produce(self, *args, **kwargs):
                 seen.append(set_paused(operator, "B01", topic, True))
+                seen.append(set_paused(operator, None, None, True))
                 producer.produce(*args, **kwargs)
 
         self.assertTrue(process(self.db, self.root, first, PauseAtSend(), BANKS))
-        self.assertEqual([s["producing"] for s in seen], [1])
+        self.assertEqual([s["producing"] for s in seen], [1, 1])
         self.assertEqual(lane_status(operator, "B01", topic)["producing"], 0)
         self.assertEqual(self.db.execute("SELECT state,acknowledged FROM submissions WHERE id=%s",
                                          (first,)).fetchone(), ("committed", 1))
         self.assertFalse(process(self.db, self.root, second, producer, BANKS))
         set_paused(operator, "B01", topic, False)
+        self.assertFalse(process(self.db, self.root, second, producer, BANKS))
+        set_paused(operator, None, None, False)
         self.assertTrue(process(self.db, self.root, second, producer, BANKS))
 
     def test_quarantine_and_registration_conflicts(self):

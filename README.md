@@ -52,9 +52,9 @@ python3 -m ctms_producer.pipeline.recovery --isolated-dev SUBMISSION_ID ORDINAL 
 
 The operator supplies the evidence. PostgreSQL audits a successful release in `chunk_recoveries`. A failed match on the attempt, ordinal or version leaves the lane as it was. Keep partially landed or indeterminate deliveries blocked for consumer-assisted resolution. Preserve their staging and broker evidence.
 
-## Pause and resume a bank/topic
+## Pause and resume delivery
 
-On the isolated development stack, initialize or upgrade the schema before starting workers. The demo also initializes the schema. An operator can then inspect or change one bank/topic while workers are running.
+On the isolated development stack, initialize or upgrade the schema and use the updated worker on every node. The demo also initializes the schema. Operators can target a single bank/topic pair, an entire bank, a topic across banks, or all delivery.
 
 ```bash
 docker compose exec -T postgres psql -U ctms -d ctms -v ON_ERROR_STOP=1 < ctms_producer/pipeline/schema.sql
@@ -63,7 +63,11 @@ python3 -m ctms_producer.pipeline.controls --isolated-dev status B01 ctms.master
 python3 -m ctms_producer.pipeline.controls --isolated-dev resume B01 ctms.master.account
 ```
 
-A pause keeps new arrivals registered and pending, blocks new reservations and cancels outstanding pre-send tokens. A submission already authorized to send can finish. The status field `producing` counts authorized submissions, including any awaiting recovery. Resuming allows a fresh reservation under the usual version gate. PostgreSQL records each change of state with its time, database user and optional reason in `lane_control_events`.
+Use `pause B01` for all topics at B01, `pause ctms.master.account` for that topic at every bank, or `pause global` for all delivery. Use the same target with `status` and `resume`. Each pause also covers future registrations. For example, resuming B01 while the account topic is paused makes its other topics eligible and keeps its account submissions pending.
+
+The status field `scope_paused` reports the selected control's own setting. `paused` includes any broader pause covering the entire selection. Inspect a specific lane for narrower exceptions. `active_pauses` lists the applicable paused bank/topic pairs, where `*` means all. `producing` counts authorized submissions in the selection, including any awaiting recovery.
+
+A pause blocks new reservations and invalidates matching pre-send tokens. A chunk already authorized to send can finish. Once all applicable pauses clear, workers can acquire fresh reservations under the usual version gate. PostgreSQL records each change of state with its scope, time, database user and optional reason in `lane_control_events`.
 
 ## Limit Kafka send rates
 

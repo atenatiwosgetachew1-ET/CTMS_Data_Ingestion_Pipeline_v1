@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS delivery_lanes (
 INSERT INTO delivery_lanes (bank, topic)
 SELECT DISTINCT bank, topic FROM submissions ON CONFLICT DO NOTHING;
 
+-- '*' denotes all banks or all topics. Preserve existing lane pauses on upgrade.
+INSERT INTO delivery_lanes (bank, topic)
+SELECT bank, '*' FROM delivery_lanes
+UNION SELECT '*', topic FROM delivery_lanes
+UNION SELECT '*', '*'
+ORDER BY 1, 2
+ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS lane_control_events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     bank text NOT NULL,
