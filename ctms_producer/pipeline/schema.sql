@@ -134,3 +134,10 @@ CREATE TABLE IF NOT EXISTS chunk_recoveries (
     recovered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     FOREIGN KEY (submission_id, ordinal) REFERENCES chunks
 );
+
+CREATE TABLE IF NOT EXISTS delivery_rate_limits (
+    scope text PRIMARY KEY,
+    messages_per_second integer NOT NULL CHECK (messages_per_second > 0),
+    tokens numeric NOT NULL CHECK (tokens BETWEEN 0 AND messages_per_second),
+    refilled_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);

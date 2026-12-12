@@ -65,6 +65,20 @@ python3 -m ctms_producer.pipeline.controls --isolated-dev resume B01 ctms.master
 
 A pause keeps new arrivals registered and pending, blocks new reservations and cancels outstanding pre-send tokens. A submission already authorized to send can finish. The status field `producing` counts authorized submissions, including any awaiting recovery. Resuming allows a fresh reservation under the usual version gate. PostgreSQL records each change of state with its time, database user and optional reason in `lane_control_events`.
 
+## Limit Kafka send rates
+
+On the isolated stack with the current schema, set the combined allowance for all workers and, optionally, a lower allowance for a bank. Rates use messages per second across all topics. Each configured token bucket starts full and can hold one second of credit. Both the global and bank buckets must have credit for a send. The default is unlimited.
+
+```bash
+python3 -m ctms_producer.pipeline.limits --isolated-dev global --set 1500
+python3 -m ctms_producer.pipeline.limits --isolated-dev B01 --set 100
+python3 -m ctms_producer.pipeline.limits --isolated-dev B01
+python3 -m ctms_producer.pipeline.limits --isolated-dev B01 --clear
+python3 -m ctms_producer.pipeline.limits --isolated-dev global --clear
+```
+
+These example values apply to the synthetic stack. PostgreSQL uses its own clock and debits both buckets in a separate, short transaction before the worker enqueues messages. A worker requests up to 32 permits at once and discards unused permits after 100 ms or at the end of the chunk. Live changes apply to subsequent grants. A queue-full retry reuses the permit for that message. The single-worker encoder benchmark measures its own direct Kafka path.
+
 ## Phase 3 daily feed arrivals
 
 On the isolated synthetic stack, schedule the 35 banks and six catalog topics for a business date with an explicit arrival deadline. This example uses UTC. The production timezone and cutoffs require owner confirmation.

@@ -1,9 +1,11 @@
 """Run explicitly against the disposable Compose stack after check-dev.sh."""
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
+from threading import Barrier
 import shutil
 import tempfile
 import time
@@ -19,6 +21,7 @@ from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.controls import lane_status, set_paused
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.feeds import daily_report, schedule_day
+from ctms_producer.pipeline.limits import configure_limit, take_tokens
 from ctms_producer.pipeline.planner import ROOT, TOPICS, checked_rows, register
 from ctms_producer.pipeline.reconciliation import import_report, window_time
 from ctms_producer.pipeline.recovery import release_unsent
@@ -472,6 +475,78 @@ class PhaseTwoTest(unittest.TestCase):
         conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
         conn.execute("SET statement_timeout='5s'")
         return conn
+
+    def test_concurrent_rate_grants_share_global_and_bank_budgets(self):
+        configure_limit(self.db, "global", 5)
+        configure_limit(self.db, "B01", 2)
+        # Freeze accrual in this disposable schema so scheduler delays cannot refill either bucket.
+        self.db.execute("UPDATE delivery_rate_limits SET refilled_at=clock_timestamp()+interval '1 hour'")
+        connections = [self.operator_connection(), self.operator_connection()]
+
+        def compete(banks, count):
+            barrier = Barrier(2, timeout=5)
+
+            def request(conn, bank):
+                barrier.wait()
+                return take_tokens(conn, bank, count)[0]
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(request, conn, bank) for conn, bank in zip(connections, banks)]
+                return sorted(f.result() for f in futures)
+
+        self.assertEqual(compete(["B01", "B01"], 3), [0, 2])
+        # B01's denied request did not debit the global bucket.
+        self.assertEqual(compete(["B02", "B03"], 2), [1, 2])
+        self.assertEqual(take_tokens(self.db, "B02", 2)[0], 0)
+        configure_limit(self.db, "global", 5)
+        self.assertEqual(take_tokens(self.db, "B02", 1)[0], 0)
+        configure_limit(self.db, "B01", 4)
+        self.assertEqual(self.db.execute("SELECT tokens FROM delivery_rate_limits WHERE scope='B01'").fetchone()[0], 0)
+        self.db.execute("UPDATE delivery_rate_limits SET refilled_at=clock_timestamp()-interval '10 seconds'")
+        self.assertEqual(take_tokens(self.db, "B01", 10)[0], 4)
+        self.assertEqual(take_tokens(self.db, "B02", 10)[0], 1)
+        configure_limit(self.db, "global", None)
+        self.assertEqual(take_tokens(self.db, "B02", 10)[0], 10)
+
+    def test_worker_observes_live_limit_and_retries_a_full_producer_queue(self):
+        topic = "ctms.master.account"
+        sid = register(self.db, self.root, self.stage(topic, [{"bank_id": "B01"},
+                       {"bank_id": "B01", "account_number": "a"}, {"bank_id": "B01", "account_number": "b"}]), BANKS)
+        configure_limit(self.db, "global", 2)
+        configure_limit(self.db, "B01", 1)
+        self.db.execute("UPDATE delivery_rate_limits SET refilled_at=clock_timestamp()+interval '1 hour'")
+        operator = self.operator_connection()
+        producer = new_producer()
+        deadline = time.monotonic() + 10
+
+        class LiveProducer:
+            accepted = 0
+            queue_full = True
+            cleared = False
+            flush = producer.flush
+
+            def produce(self, *args, **kwargs):
+                if self.queue_full:
+                    self.queue_full = False
+                    raise BufferError()
+                producer.produce(*args, **kwargs)
+                self.accepted += 1
+
+            def poll(self, timeout):
+                if time.monotonic() >= deadline:
+                    raise AssertionError("worker did not pick up the changed rate limit")
+                if timeout and self.accepted == 1 and not self.cleared:
+                    configure_limit(operator, "B01", None)
+                    self.cleared = True
+                return producer.poll(timeout)
+
+        wrapped = LiveProducer()
+        self.assertTrue(process(self.db, self.root, sid, wrapped, BANKS))
+        self.assertTrue(wrapped.cleared)
+        self.assertEqual(wrapped.accepted, 2)
+        self.assertEqual(take_tokens(self.db, "B02", 1)[0], 0)
+        self.assertEqual(self.db.execute("SELECT acknowledged,rejected FROM submissions WHERE id=%s",
+                                         (sid,)).fetchone(), (2, 1))
 
     def test_pause_blocks_new_work_and_invalidates_existing_reservations(self):
         topic = "ctms.master.account"

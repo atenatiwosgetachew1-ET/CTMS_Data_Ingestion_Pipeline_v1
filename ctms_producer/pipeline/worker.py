@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 
 from ctms_producer.contract.producer import Quarantine, TopicEncoder
 from .claims import begin_delivery, reserve
+from .limits import SendAllowance, admission_connection
 from .planner import TOPICS, checked_rows
 
 
@@ -29,7 +30,7 @@ def process(conn, root, submission_id, producer, allowed_banks):
     return process_reserved(conn, root, reservation, producer, allowed_banks)
 
 
-def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows):
+def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows, allowance):
     """The caller commits this evidence only after all deliveries have drained."""
     refs = TransactionDates(conn)
     key_digests = set()
@@ -55,6 +56,7 @@ def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows):
             continue
         field_issues.update(f"{reason}:{field}" for reason, field in msg.issues)
         counts["invalid_dates"] += any(reason == "invalid_date" for reason, _ in msg.issues)
+        allowance.acquire(len(rows) - line + 1, producer, errors)
         deadline = monotonic() + 30
         while True:
             producer.poll(0)
@@ -89,6 +91,11 @@ def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows):
 def process_reserved(conn, root, reservation, producer, allowed_banks):
     if not conn.autocommit or conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires an idle autocommit connection")
+    with admission_connection(conn) as admission:
+        return _process_reserved(conn, root, reservation, producer, allowed_banks, admission)
+
+
+def _process_reserved(conn, root, reservation, producer, allowed_banks, admission):
     sid = reservation.submission_id
     while reservation is not None:
         chunk = conn.execute("""
@@ -133,7 +140,8 @@ def process_reserved(conn, root, reservation, producer, allowed_banks):
                 """, (sid, ordinal, sid, reservation.attempt, ordinal)).fetchone()
                 if prior is None:
                     raise RuntimeError("delivery ownership lost")
-                counts, issues = send_chunk(conn, producer, encoder, topic, sid, ordinal, rows)
+                counts, issues = send_chunk(conn, producer, encoder, topic, sid, ordinal, rows,
+                                            SendAllowance(admission, bank))
                 ack, rejected, old_issues, invalid_dates, last = prior
                 ack += counts["ack"]
                 rejected += counts["rejected"]
