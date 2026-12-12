@@ -44,6 +44,19 @@ ALTER TABLE submissions ADD COLUMN IF NOT EXISTS version bigint
     GENERATED ALWAYS AS ((descriptor->>'submission_version')::bigint) STORED;
 CREATE UNIQUE INDEX IF NOT EXISTS submissions_lane_version
     ON submissions(bank, topic, version);
+
+-- A declared submission may arrive later. Only its same-bank Transaction checkpoint satisfies the dependency.
+CREATE OR REPLACE VIEW waiting_for_transaction AS
+SELECT f.id FROM submissions f
+WHERE f.topic='ctms.fact.features' AND f.state='pending'
+  AND EXISTS (
+      SELECT 1 FROM jsonb_to_recordset(f.descriptor->'transaction_dependencies')
+          AS dep(submission_id text, version bigint)
+      WHERE NOT EXISTS (
+          SELECT 1 FROM submissions tx WHERE tx.id=dep.submission_id AND tx.version=dep.version
+            AND tx.bank=f.bank AND tx.topic='ctms.fact.transactions' AND tx.state='committed'
+      )
+  );
 ALTER TABLE submissions DROP CONSTRAINT IF EXISTS submissions_bank_topic_key;
 ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempt uuid;
 ALTER TABLE submissions ADD COLUMN IF NOT EXISTS reserved_until timestamptz;

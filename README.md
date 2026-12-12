@@ -4,6 +4,25 @@ The producer will deliver bank submissions from the gateway to six existing CTMS
 
 ## Phase 4 worker comparison
 
+### Synthetic Feature prerequisites
+
+For each new nonempty Feature submission, the gateway event supplies `transaction_dependencies`. List the complete set of Transaction submissions required for validation, including applicable corrections. Use each immutable gateway submission ID and its version. For example, a Feature depending on an original submission and one correction carries this event field.
+
+```json
+{
+  "transaction_dependencies": [
+    {"submission_id": "B01-transactions-original", "version": 1},
+    {"submission_id": "B01-transactions-correction", "version": 2}
+  ]
+}
+```
+
+The Feature may arrive first. Both direct claims and queue discovery wait until every named same-bank Transaction submission has committed. The worker then validates the original staged rows against the bank's committed transaction timestamps. Missing references and conflicting timestamps retain their separate quarantine reasons. The declarations identify the required checkpoints. The validator reads the current committed timestamp for each key. Retries of a gateway event must repeat the same dependencies. Previously registered descriptors retain their original semantics, and empty submissions can omit the list.
+
+The daily feed report shows `waiting_for_transaction` and the IDs of waiting submissions. On the isolated stack, an operations monitor can run `python3 -m ctms_producer.pipeline.feeds --isolated-dev 2026-11-01 --check-overdue` for a scheduled day. It prints affected feeds and exits 1 if any are waiting past their configured deadline. Passing the deadline leaves staged data eligible for later delivery. The synthetic gateway treats the declared list as complete for this Feature version. Confirm that guarantee and the cutoff with the gateway owner before pilot.
+
+### One and two workers
+
 On the isolated development stack, run `python3 -m benchmarks.phase4 --isolated-dev` for one worker or add `--workers 2` for two worker processes on the same host. Foundation runs both trials after the direct Kafka benchmark. Each trial stages 24,576 full-width synthetic rows from B01–B04 across all six topics, with 1,024 rows per submission and 512 per chunk. Each worker handles whole banks so Transaction submissions finish before their corresponding Feature submissions. The workers share a global limit of 15,000 messages/s and bank rates are unlimited. Each trial uses a fresh PostgreSQL schema and temporary staging directory.
 
 The summary reports registration time (including checksum verification), aggregate worker CPU seconds, time with both workers active, and acknowledgement rates. The worker rate uses the interval from the first worker starting delivery to the last worker finishing. The registration-through-delivery rate also includes starting the worker processes. Fixture generation and schema setup precede both timers. Each trial requires 24 committed submissions, 48 matching chunk receipts, 24,576 acknowledged rows, zero rejections and zero field diagnostics. The two-worker trial also checks that their delivery intervals overlap. Consumer drain and two-node scaling have separate Phase 4 gates.

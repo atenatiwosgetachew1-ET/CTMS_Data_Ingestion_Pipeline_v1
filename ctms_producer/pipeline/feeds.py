@@ -34,16 +34,22 @@ def daily_report(conn, day):
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute("""
             WITH latest AS (
-                SELECT DISTINCT ON (bank, topic) bank, topic, id, version, state,
+                SELECT DISTINCT ON (bank, topic) bank, topic, s.id, version, state,
                        (descriptor->>'expected_rows')::bigint AS expected_rows,
                        min(registered_at) OVER feed AS first_known_receipt,
-                       bool_or(registered_at IS NULL) OVER feed AS unknown_receipt
-                FROM submissions WHERE business_date=%s
+                       bool_or(registered_at IS NULL) OVER feed AS unknown_receipt,
+                       w.id IS NOT NULL AS waiting,
+                       array_agg(s.id) FILTER (WHERE w.id IS NOT NULL) OVER feed AS waiting_ids
+                FROM submissions s LEFT JOIN waiting_for_transaction w ON w.id=s.id
+                WHERE business_date=%s
                 WINDOW feed AS (PARTITION BY bank, topic)
                 ORDER BY bank, topic, version DESC
             )
             SELECT e.bank, e.topic, e.business_date, e.deadline, s.id AS submission_id,
-                   s.version, s.state AS delivery_state, s.expected_rows,
+                   s.version, CASE WHEN s.waiting THEN 'waiting_for_transaction'
+                                   ELSE s.state END AS delivery_state, s.expected_rows,
+                   coalesce(s.waiting_ids, ARRAY[]::text[]) AS waiting_submission_ids,
+                   (s.waiting_ids IS NOT NULL AND statement_timestamp() >= e.deadline) AS transaction_dependency_overdue,
                    last_report.run_id AS last_report_id, last_report.window_end AS last_report_window_end,
                    last_report.result->>'status' AS last_report_status,
                    (last_report.result->>'latest_covered_version')::bigint AS last_report_version,
@@ -73,6 +79,8 @@ if __name__ == "__main__":
     parser.add_argument("day", type=date.fromisoformat, help="business date (YYYY-MM-DD)")
     parser.add_argument("--deadline", type=datetime.fromisoformat,
                         help="schedule this day's feeds with an offset-qualified arrival deadline")
+    parser.add_argument("--check-overdue", action="store_true",
+                        help="print feeds overdue while awaiting Transactions and exit 1 if any need attention")
     args = parser.parse_args()
     with psycopg.connect(DSN, autocommit=True) as conn:
         conn.execute(SCHEMA.read_text())
@@ -82,4 +90,8 @@ if __name__ == "__main__":
             rows = daily_report(conn, args.day)
         except ValueError as exc:
             parser.error(str(exc))
+        if args.check_overdue:
+            rows = [row for row in rows if row["transaction_dependency_overdue"]]
         print(json.dumps(rows, default=lambda value: value.isoformat(), indent=2))
+        if args.check_overdue and rows:
+            raise SystemExit(1)

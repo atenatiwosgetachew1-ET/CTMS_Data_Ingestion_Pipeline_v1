@@ -31,6 +31,7 @@ def reserve(conn, submission_id=None, *, seconds=60):
             JOIN delivery_lanes topic_scope ON topic_scope.bank='*' AND topic_scope.topic=s.topic
             WHERE (%(id)s::text IS NULL OR s.id=%(id)s)
               AND s.state='pending' AND NOT lane.paused
+              AND NOT EXISTS (SELECT 1 FROM waiting_for_transaction w WHERE w.id=s.id)
               AND NOT (all_lanes.paused OR bank_scope.paused OR topic_scope.paused)
               AND (s.reserved_until IS NULL OR s.reserved_until <= clock_timestamp())
               AND (s.version=1 OR EXISTS (

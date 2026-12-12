@@ -45,12 +45,28 @@ def register(conn, root, event, allowed_banks):
                                          "manifest_uri", "checksum_sha256", "expected_rows")}
     if type(event["expected_rows"]) is not int or event["expected_rows"] < 0:
         raise ValueError("invalid expected row count")
+    if "transaction_dependencies" in event:
+        deps = event["transaction_dependencies"]
+        if topic != "ctms.fact.features" or not isinstance(deps, list) or not deps:
+            raise ValueError("transaction_dependencies requires a nonempty list on a Feature submission")
+        by_id = {}
+        for dep in deps:
+            if not isinstance(dep, dict) or set(dep) != {"submission_id", "version"}:
+                raise ValueError("each Transaction dependency requires submission_id and version")
+            tx_id, version = dep["submission_id"], dep["version"]
+            if (not isinstance(tx_id, str) or not tx_id.strip() or tx_id == sid or tx_id in by_id
+                    or type(version) is not int or not 1 <= version <= 2**63 - 1):
+                raise ValueError("invalid or repeated Transaction dependency")
+            by_id[tx_id] = version
+        descriptor["transaction_dependencies"] = [dict(submission_id=k, version=by_id[k]) for k in sorted(by_id)]
     with conn.transaction():
         ensure_lane(conn, bank, topic)
         inserted = conn.execute(
             "INSERT INTO submissions(id,bank,topic,business_date,descriptor) VALUES (%s,%s,%s,%s,%s) "
             "ON CONFLICT DO NOTHING RETURNING id", (sid, bank, topic, day, Jsonb(descriptor))).fetchone()
         if inserted:
+            if topic == "ctms.fact.features" and event["expected_rows"] and "transaction_dependencies" not in descriptor:
+                raise ValueError("new nonempty Feature submissions require transaction_dependencies")
             manifest = json.loads(verified_bytes(root, event["manifest_uri"], event["checksum_sha256"]))
             if not isinstance(manifest, dict) or not isinstance(manifest.get("chunks"), list):
                 raise ValueError("manifest requires a chunk list")

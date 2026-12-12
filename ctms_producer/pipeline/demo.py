@@ -45,7 +45,9 @@ if __name__ == "__main__":
         if claim is not None:
             process_reserved(conn, root, claim, new_producer(), BANKS)
         state, ack, rejected = conn.execute(
-            "SELECT state,acknowledged,rejected FROM submissions WHERE id=%s", (sid,)).fetchone()
+            """SELECT CASE WHEN w.id IS NOT NULL THEN 'waiting_for_transaction' ELSE s.state END,
+                      s.acknowledged,s.rejected FROM submissions s LEFT JOIN waiting_for_transaction w USING(id)
+               WHERE s.id=%s""", (sid,)).fetchone()
         print(json.dumps(dict(submission_id=sid, state=state, acknowledged=ack, rejected=rejected)))
-        if state != "committed":
+        if state not in ("committed", "waiting_for_transaction"):
             raise SystemExit(1)

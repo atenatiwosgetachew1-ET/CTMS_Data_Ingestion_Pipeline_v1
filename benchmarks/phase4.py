@@ -40,9 +40,12 @@ def stage_inputs(root):
         manifest = root / f"{sid}.json"
         payload = json.dumps({"chunks": chunks}).encode()
         manifest.write_bytes(payload)
-        events.append(dict(event_id=f"{sid}-event", submission_id=sid, submission_version=1, bank_id=bank,
-                           category=topic.split(".")[-1], business_date="2026-11-01", expected_rows=frame.height,
-                           manifest_uri=manifest.name, checksum_sha256=sha256(payload).hexdigest()))
+        event = dict(event_id=f"{sid}-event", submission_id=sid, submission_version=1, bank_id=bank,
+                     category=topic.split(".")[-1], business_date="2026-11-01", expected_rows=frame.height,
+                     manifest_uri=manifest.name, checksum_sha256=sha256(payload).hexdigest())
+        if topic == "ctms.fact.features":
+            event["transaction_dependencies"] = [dict(submission_id=f"{bank}-ctms.fact.transactions", version=1)]
+        events.append(event)
     return events
 
 

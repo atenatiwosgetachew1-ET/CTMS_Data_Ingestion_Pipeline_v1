@@ -148,6 +148,8 @@ class PhaseTwoTest(unittest.TestCase):
                 if spec["table"] == "feature":
                     rows[0]["transaction_date_time"] = "2026-11-01T14:22:05Z"
                 event = self.stage(topic, rows)
+                if spec["table"] == "feature":
+                    event["transaction_dependencies"] = [dict(submission_id=self.event["submission_id"], version=1)]
             sid = register(self.db, self.root, event, BANKS)
             self.assertEqual(register(self.db, self.root, event, BANKS), sid)
             self.assertEqual(register(self.db, self.root, {**event, "event_id": sid + "-repeat"}, BANKS), sid)
@@ -202,6 +204,8 @@ class PhaseTwoTest(unittest.TestCase):
                     value["account_balance"] = 9.75
                 rows = [] if identity == empty else [value]
                 event = self.stage(topic, rows, bank=bank, version=2 if identity in corrections else 1)
+                if topic == "ctms.fact.features":
+                    event["transaction_dependencies"] = [dict(submission_id=f"{bank}-transactions-v1-submission", version=1)]
                 sid = register(self.db, self.root, event, BANKS)
                 self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
                 submitted.append(sid)
@@ -465,7 +469,7 @@ class PhaseTwoTest(unittest.TestCase):
         self.assertEqual([row["transaction_amount"] for row in observed], [12500, 12000, 777])
 
     def test_feature_discovery_before_and_after_transaction_checkpoint(self):
-        """Characterize early Feature rejection while the matching Transaction is in flight."""
+        """A Feature stays staged until its declared Transaction checkpoint commits."""
         tx_topic, feature_topic = "ctms.fact.transactions", "ctms.fact.features"
         account_topic = "ctms.master.account"
         examples = json.loads((ROOT / "tests/fixtures/wire-examples.json").read_text())
@@ -473,11 +477,17 @@ class PhaseTwoTest(unittest.TestCase):
         feature = next(e for e in examples if e["topic"] == feature_topic)
         account = {"bank_id": "B02", "account_number": "A-002"}
 
-        tx_id = register(self.db, self.root, self.stage(tx_topic, [tx["value"]]), BANKS)
+        day = date.fromisoformat(self.event["business_date"])
+        cutoff = self.db.execute("SELECT clock_timestamp() - interval '1 hour'").fetchone()[0]
+        schedule_day(self.db, day, cutoff)
+        tx_event = self.stage(tx_topic, [tx["value"]])
+        feature_event = self.stage(feature_topic, [feature["value"]])
+        feature_event["transaction_dependencies"] = [dict(submission_id=tx_event["submission_id"], version=1)]
+        feature_id = register(self.db, self.root, feature_event, BANKS)
+        self.assertIsNone(reserve(self.db))
+        tx_id = register(self.db, self.root, tx_event, BANKS)
         tx_claim = reserve(self.db)
         self.assertEqual(tx_claim.submission_id, tx_id)
-        feature_event = self.stage(feature_topic, [feature["value"]])
-        feature_id = register(self.db, self.root, feature_event, BANKS)
         account_id = register(self.db, self.root, self.stage(account_topic, [account], bank="B02"), BANKS)
         other = self.operator_connection()
         other_producer = new_producer()
@@ -496,12 +506,15 @@ class PhaseTwoTest(unittest.TestCase):
             self.assertEqual(other.execute("SELECT state FROM submissions WHERE id=%s", (tx_id,)).fetchone(),
                              ("producing",))
             self.assertIsNone(other.execute("SELECT stamp FROM transaction_dates").fetchone())
-            discover_and_deliver(feature_id)
+            self.assertIsNone(reserve(other, feature_id))
             discover_and_deliver(account_id)
             self.assertEqual(other.execute("SELECT state,acknowledged,rejected FROM submissions WHERE id=%s",
-                                           (feature_id,)).fetchone(), ("committed", 0, 1))
-            self.assertEqual(other.execute("SELECT reason FROM quarantine WHERE submission_id=%s",
-                                           (feature_id,)).fetchall(), [("missing_transaction_reference",)])
+                                           (feature_id,)).fetchone(), ("pending", 0, 0))
+            waiting = next(r for r in daily_report(other, day) if r["submission_id"] == feature_id)
+            self.assertEqual(waiting["delivery_state"], "waiting_for_transaction")
+            self.assertTrue(waiting["transaction_dependency_overdue"])
+            self.assertIsNone(other.execute("SELECT reason FROM quarantine WHERE submission_id=%s",
+                                            (feature_id,)).fetchone())
             self.assertEqual(other.execute("SELECT state,acknowledged,rejected FROM submissions WHERE id=%s",
                                            (account_id,)).fetchone(), ("committed", 1, 0))
             return 0
@@ -515,14 +528,37 @@ class PhaseTwoTest(unittest.TestCase):
         self.assertEqual(dict(self.read_deliveries(*reader)), {
             (tx_topic, tx["key"]): [tx["value"]], (account_topic, "B02|A-002"): [account]})
 
-        # Register the identical immutable manifest as a new version after the timestamp becomes visible.
         reader = self.open_readback()
-        replay_id = register(other, self.root, {**feature_event, "submission_version": 2,
-                             "submission_id": "feature-after-commit", "event_id": "feature-after-commit"}, BANKS)
-        discover_and_deliver(replay_id)
+        discover_and_deliver(feature_id)
+        self.assertIsNone(reserve(other, feature_id))
         self.assertEqual(other.execute("SELECT state,acknowledged,rejected FROM submissions WHERE id=%s",
-                                       (replay_id,)).fetchone(), ("committed", 1, 0))
+                                       (feature_id,)).fetchone(), ("committed", 1, 0))
         self.assertEqual(dict(self.read_deliveries(*reader)), {(feature_topic, feature["key"]): [feature["value"]]})
+
+    def test_feature_waits_for_all_declared_versions_before_final_validation(self):
+        tx = {"bank_id": "B01", "transaction_id": "T", "transaction_date_time": "2026-11-01T12:00:00Z"}
+        first = self.stage("ctms.fact.transactions", [tx])
+        correction = self.stage("ctms.fact.transactions", [tx], version=2)
+        rows = [{**tx, "transaction_id": "absent"}, {**tx, "transaction_date_time": "2026-11-01T13:00:00Z"}]
+        feature = self.stage("ctms.fact.features", rows)
+        with self.assertRaisesRegex(ValueError, "require transaction_dependencies"):
+            register(self.db, self.root, feature, BANKS)
+        deps = [dict(submission_id=e["submission_id"], version=e["submission_version"]) for e in (first, correction)]
+        sid = register(self.db, self.root, {**feature, "transaction_dependencies": deps}, BANKS)
+        self.assertEqual(register(self.db, self.root, {**feature, "transaction_dependencies": deps[::-1]}, BANKS), sid)
+        with self.assertRaisesRegex(ValueError, "conflicting submission"):
+            register(self.db, self.root, {**feature, "transaction_dependencies": deps[:1]}, BANKS)
+        producer = new_producer()
+        first_id = register(self.db, self.root, first, BANKS)
+        self.assertTrue(process(self.db, self.root, first_id, producer, BANKS))
+        self.assertIsNone(reserve(self.db, sid))
+        correction_id = register(self.db, self.root, correction, BANKS)
+        self.assertIsNone(reserve(self.db, sid))
+        self.assertTrue(process(self.db, self.root, correction_id, producer, BANKS))
+        self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+        reasons = self.db.execute("SELECT reason FROM quarantine WHERE submission_id=%s ORDER BY line_number",
+                                  (sid,)).fetchall()
+        self.assertEqual(reasons, [("missing_transaction_reference",), ("transaction_date_mismatch",)])
 
     def test_busy_lane_and_concurrent_discovery(self):
         sid = register(self.db, self.root, self.event, BANKS)
