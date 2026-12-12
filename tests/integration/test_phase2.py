@@ -464,6 +464,66 @@ class PhaseTwoTest(unittest.TestCase):
         observed = self.read_deliveries(*reader)[topic, "B01|T-001"]
         self.assertEqual([row["transaction_amount"] for row in observed], [12500, 12000, 777])
 
+    def test_feature_discovery_before_and_after_transaction_checkpoint(self):
+        """Characterize early Feature rejection while the matching Transaction is in flight."""
+        tx_topic, feature_topic = "ctms.fact.transactions", "ctms.fact.features"
+        account_topic = "ctms.master.account"
+        examples = json.loads((ROOT / "tests/fixtures/wire-examples.json").read_text())
+        tx = next(e for e in examples if e["topic"] == tx_topic)
+        feature = next(e for e in examples if e["topic"] == feature_topic)
+        account = {"bank_id": "B02", "account_number": "A-002"}
+
+        tx_id = register(self.db, self.root, self.stage(tx_topic, [tx["value"]]), BANKS)
+        tx_claim = reserve(self.db)
+        self.assertEqual(tx_claim.submission_id, tx_id)
+        feature_event = self.stage(feature_topic, [feature["value"]])
+        feature_id = register(self.db, self.root, feature_event, BANKS)
+        account_id = register(self.db, self.root, self.stage(account_topic, [account], bank="B02"), BANKS)
+        other = self.operator_connection()
+        other_producer = new_producer()
+        tx_producer = new_producer()
+        reader = self.open_readback()
+
+        def discover_and_deliver(expected_id):
+            claim = reserve(other)
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim.submission_id, expected_id)
+            self.assertTrue(process_reserved(other, self.root, claim, other_producer, BANKS))
+
+        def flush_before_checkpoint(timeout):
+            self.assertEqual(tx_producer.flush(timeout), 0)
+            # The broker has acknowledged the Transaction. Its database checkpoint is still open.
+            self.assertEqual(other.execute("SELECT state FROM submissions WHERE id=%s", (tx_id,)).fetchone(),
+                             ("producing",))
+            self.assertIsNone(other.execute("SELECT stamp FROM transaction_dates").fetchone())
+            discover_and_deliver(feature_id)
+            discover_and_deliver(account_id)
+            self.assertEqual(other.execute("SELECT state,acknowledged,rejected FROM submissions WHERE id=%s",
+                                           (feature_id,)).fetchone(), ("committed", 0, 1))
+            self.assertEqual(other.execute("SELECT reason FROM quarantine WHERE submission_id=%s",
+                                           (feature_id,)).fetchall(), [("missing_transaction_reference",)])
+            self.assertEqual(other.execute("SELECT state,acknowledged,rejected FROM submissions WHERE id=%s",
+                                           (account_id,)).fetchone(), ("committed", 1, 0))
+            return 0
+
+        class DelayedCheckpoint:
+            poll = tx_producer.poll
+            produce = tx_producer.produce
+            flush = staticmethod(flush_before_checkpoint)
+
+        self.assertTrue(process_reserved(self.db, self.root, tx_claim, DelayedCheckpoint(), BANKS))
+        self.assertEqual(dict(self.read_deliveries(*reader)), {
+            (tx_topic, tx["key"]): [tx["value"]], (account_topic, "B02|A-002"): [account]})
+
+        # Register the identical immutable manifest as a new version after the timestamp becomes visible.
+        reader = self.open_readback()
+        replay_id = register(other, self.root, {**feature_event, "submission_version": 2,
+                             "submission_id": "feature-after-commit", "event_id": "feature-after-commit"}, BANKS)
+        discover_and_deliver(replay_id)
+        self.assertEqual(other.execute("SELECT state,acknowledged,rejected FROM submissions WHERE id=%s",
+                                       (replay_id,)).fetchone(), ("committed", 1, 0))
+        self.assertEqual(dict(self.read_deliveries(*reader)), {(feature_topic, feature["key"]): [feature["value"]]})
+
     def test_busy_lane_and_concurrent_discovery(self):
         sid = register(self.db, self.root, self.event, BANKS)
         independent = self.stage("ctms.master.account", [])
