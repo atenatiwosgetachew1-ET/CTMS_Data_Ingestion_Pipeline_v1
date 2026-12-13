@@ -87,7 +87,7 @@ Recommended implementation: keep validated, versioned configuration in PostgreSQ
 
 ### Workload profile worksheet
 
-Use the [editable CSV worksheet](workload-profiles.csv) to agree on the workload before the target machines arrive. It includes the six contract topics for synthetic bank B01 in each scenario. Copy rows for more bank aliases or delivery windows. Keep aggregate counts, timestamps and source references in the worksheet. Blank means unknown. Enter zero only when confirmed.
+Use the [editable CSV worksheet](workload-profiles.csv) for synthetic replay before operational figures are available. The provisional Ethiopian evening profile (ET-v1) covers three fictional banks, six contract topics and three alternative scenarios. Each row labels its inputs as assumptions. Replace them with aggregate evidence as it becomes available, keeping the profile revision used for each run.
 
 | Scenario | Gateway input | Consumer input |
 | --- | --- | --- |
@@ -99,7 +99,21 @@ Use offset-qualified timestamps with dates, and record the schedule timezone. Th
 
 For feeds sharing a window, sum **new rows + pending producer rows** to get producer demand. Consumer demand adds **already acknowledged but unlanded rows** to that total, assuming all forecast input is valid. Divide each total by its own available seconds to obtain the minimum average rows/s for that stage. Estimate serialized value bytes by multiplying each feed's producer demand by its mean value size before summing. Replay staggered arrivals and overlapping deadlines on the target cluster since an average can hide a late burst.
 
-For example, consider a synthetic catch-up window with 12,000 new rows, 6,000 waiting to be sent and 3,000 already acknowledged but unlanded. The producer needs 18,000 acknowledgements in its 300-second window, or 60 rows/s. The consumer needs to land 21,000 updates in its 600-second window, or 35 rows/s. Keep these illustrative inputs and [the hosted comparison workload](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/49117928367) separate from target-host measurements.
+#### Provisional Ethiopian evening profile
+
+The National Bank of Ethiopia reports substantial digital payment activity across channels. That supports exercising transaction-heavy submissions. The quantities below are engineering choices for CTMS replay. National payment totals count a different population from CTMS feed rows. [NBE Financial Stability Report, payment systems section](https://nbe.gov.et/wp-content/uploads/2024/11/Financial-Stability-Report_NOV2024.pdf#page=57)
+
+Use 24-hour East Africa Time (`Africa/Addis_Ababa`, UTC+03:00) and ISO Gregorian dates. The fixture date is interchangeable. For this evening scenario, adopt the design guide's proposed 18:30 acknowledgement cutoff and 19:00 consumer start, and assume a 20:00 landing deadline. These times describe CTMS replay on a synthetic business date. [Addis Ababa time zone](https://www.timeanddate.com/time/zone/ethiopia/addis-ababa)
+
+For an ordinary evening, B03 supplies 100,000 transactions, one Feature per transaction, 2,000 account updates, 1,000 individual and 100 corporate customer updates, and 900 related-party rows. Multiply those counts by two for B02 and four for B01 to exercise unequal bank sizes. Assume 1,500 serialized value bytes per row across feeds until samples are available. The full 35-bank worst-case envelope in [Adding a node](#adding-a-node) is a separate scale test.
+
+| Alternative evening scenario | Producer rows | Send window ends at 18:30 | Required send rows/s | Consumer rows | Required landed rows/s, 19:00–20:00 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Normal day, all inputs staged at 17:30 | 1,428,000 | 60 min | 397 | 1,428,000 | 397 |
+| Peak burst, twice the ordinary rows staged together at 18:00 | 2,856,000 | 30 min | 1,587 | 2,856,000 | 794 |
+| Catch-up, service resumes at 18:15 | 2,856,000 | 15 min | 3,174 | 3,570,000 | 992 |
+
+Rates round the required stage averages up to whole rows/s before headroom. At catch-up, 1,428,000 new rows are ready alongside 1,428,000 older unsent rows. Another 714,000 older rows already have Kafka acknowledgements and still require landing. Start with a scaled-down synthetic replay that preserves bank/topic proportions and backlog states. Size the workers after full-window tests on the intended servers. Calibrate using aggregate manifest arrivals, serialized byte counts, broker acknowledgements and the corresponding consumer landing reports from an ordinary and a busy window.
 
 ## Phase checklist
 
