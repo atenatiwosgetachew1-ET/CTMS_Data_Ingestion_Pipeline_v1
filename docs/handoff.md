@@ -4,9 +4,18 @@
 
 **Worker rollout decision.** Continue isolated resilience tests now. When the additional machines and workers are available, repeat comparable workloads on the intended servers and run the two-host recovery drill. Worker sizing, real consumer drain and the agreed delivery window remain open Phase 4 goals. The two-container recovery rehearsal measured one host.
 
-**Latest verified run.** At `1ceb598` the consumer interruption step and runner cleanup succeeded. Its assertions verified restart at the initial offset plus one, a backlog of two, and a final offset equal to the initial offset plus three. The synthetic sink landed 12500, 12000 and 777 in order for one key. Reconciliation matched three producer acknowledgements across two submissions. The run and jobs APIs confirmed success. Absolute partition offsets require the run summary. [Foundation run 21](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/49083480034)
+**Latest verified run.** Foundation run 22 passed at `4f2a983` on `foundation/architecture-and-ci`. The hosted PostgreSQL/Kafka integration step included the one-slot native producer queue test. It observed a full queue, retried, committed one receipt for two acknowledged rows and read back 12500 then 12000 for the same key. The consumer interruption step and teardown also passed. Verified with the Actions run and jobs APIs, `git status -sb`, `git log -3 --oneline` and `git diff --check`. [Foundation run 22](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/49095260134)
 
-**Next executable task.** Verify the new full-queue integration test on the isolated Foundation runner. The test limits the native Kafka producer queue to one message and requires an observed queue-full error, a successful retry, one durable two-row receipt and ordered Kafka readback. Local checks passed with `python3 -m unittest discover -s tests -v` (14 offline tests), `python3 -m py_compile tests/integration/test_phase2.py`, `python3 scripts/generate-spec.py --check` and `git diff --check`. Track clock skew and sustained backpressure separately from this short saturation test.
+**Owner-supplied GitHub summaries.** Each Phase 4 trial used four synthetic banks and six topics on one runner, committed 24 feeds, verified 48 chunk receipts and acknowledged 24,576 rows. Both synthetic consumers resumed with two records pending and landed 12500, 12000 and 777 in order for one key. Reconciliation matched three acknowledgements. The pasted summaries omit workflow run numbers, so the consumer drill IDs identify the measurements below.
+
+| Consumer drill ID | Partition and offsets (start → resume → final) | Phase 1 direct Kafka msg/s | Phase 4 worker-only rows/s (one / two workers) | Phase 4 including registration rows/s (one / two workers) |
+| --- | --- | ---: | ---: | ---: |
+| `3672fc5a542e4923b81eafa8b1b64b3d` | 0 · 14596 → 14597 → 14599 | 22,513 | 3,228 / 3,718 | 3,109 / 3,577 |
+| `9d1dbc1f80bb4bc4a735b2a425640e3c` | 7 · 14556 → 14557 → 14559 | 17,824 | 2,768 / 3,667 | 2,671 / 3,506 |
+
+**Clock-skew drill on `foundation/architecture-and-ci`.** Foundation now exercises two database sessions with opposing ten-minute Python worker clock offsets on one runner. It checks the five-second reservation against PostgreSQL time, refuses an early takeover, denies the expired owner's authorization before takeover and its delivery attempt after takeover, then requires the replacement's receipt, committed submission counts and ordered Kafka readback. The README includes the isolated invocation. Local checks passed with `python3 -m unittest discover -s tests -v` (14 offline tests), module compilation, drill CLI help, catalog drift check, workflow YAML parsing, shell syntax validation and `git diff --check`.
+
+**Next executable task.** Verify the Foundation step **Verify pre-send lease expiry under opposing worker clock offsets** and record its commit and result. Sustained backpressure, representative peak capacity, actual consumer verification and the two-host rollout drill remain open.
 
 ## Earlier session records
 

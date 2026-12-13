@@ -73,6 +73,14 @@ jobs:
           python3 -m benchmarks.consumer_interruption --isolated-dev | tee consumer-interruption-results.json
           echo '### Consumer interruption and reconciliation' >> "$GITHUB_STEP_SUMMARY"
           cat consumer-interruption-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify pre-send lease expiry under opposing worker clock offsets
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          python3 -m pip install time-machine==3.2.0
+          python3 -m benchmarks.clock_skew --isolated-dev | tee clock-skew-results.json
+          echo '### Worker clock skew and lease expiry' >> "$GITHUB_STEP_SUMMARY"
+          cat clock-skew-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()

@@ -47,6 +47,10 @@ On the isolated Compose stack, run `python3 -m benchmarks.consumer_interruption 
 
 The summary records the starting, resumed and final offsets, backlog at restart and reconciliation status. This drill covers interruption immediately after a successful group checkpoint. A crash between a sink write and an offset commit and production PySpark/Hudi recovery require separate evidence.
 
+### Worker clock skew
+
+On the isolated development stack, install the drill dependency with `python3 -m pip install time-machine==3.2.0` and run `python3 -m benchmarks.clock_skew --isolated-dev`. The drill uses two PostgreSQL sessions in one Python process. It shifts the original worker's Python wall clock ten minutes behind and the replacement's ten minutes ahead during their respective calls. PostgreSQL measures the five-second pre-send lease on its own clock. The drill checks early takeover, expired authorization and stale completion, then verifies the replacement's receipts and the ordered Kafka values 12500, 12000 and 777. Foundation publishes the result under **Worker clock skew and lease expiry**.
+
 ### Run the checkpoint recovery drill on two development hosts
 
 Use the same revision on both hosts with the project dependencies installed, a common writable staging directory and a disposable PostgreSQL database and Kafka cluster reachable from both. Set `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER` on both hosts to the shared development endpoints. Provision the synthetic topics first. The broker must advertise a listener reachable from both hosts. Foundation rehearses the same drill using two sequential containers, a shared staging mount and the loopback Compose services on one Linux runner.
