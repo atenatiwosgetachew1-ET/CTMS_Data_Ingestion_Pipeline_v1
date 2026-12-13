@@ -95,6 +95,29 @@ jobs:
           python3 -m benchmarks.et_catchup --isolated-dev | tee et-catchup-results.json
           echo '### ET-v1 scaled catch-up' >> "$GITHUB_STEP_SUMMARY"
           cat et-catchup-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Replay the same ET-v1 catch-up with two workers on one host
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          fixture_id=$(python3 -c 'import json; print(json.load(open("et-catchup-results.json"))["fixture_id"])')
+          python3 -m benchmarks.et_catchup --isolated-dev --workers 2 --fixture-id "$fixture_id" | tee et-catchup-two-results.json
+          echo '### ET-v1 scaled catch-up with two workers' >> "$GITHUB_STEP_SUMMARY"
+          cat et-catchup-two-results.json >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          one = json.loads(Path("et-catchup-results.json").read_text())
+          two = json.loads(Path("et-catchup-two-results.json").read_text())
+          for key in ("fixture_id", "scale_divisor", "already_acknowledged", "pending_before_recovery",
+                      "new_rows", "recovery_acknowledgements", "landed_rows", "verified_chunk_receipts",
+                      "matched_feeds", "final_lag"):
+              if one[key] != two[key]:
+                  raise SystemExit(f"ET-v1 trial mismatch for {key}")
+          rate = "recovery_rows_per_second"
+          change = 100 * (two[rate] / one[rate] - 1)
+          print(f"Recovery send on one runner: {one[rate]:,.0f} rows/s with one worker, "
+                f"{two[rate]:,.0f} with two ({change:+.1f}%).")
+          PY
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()

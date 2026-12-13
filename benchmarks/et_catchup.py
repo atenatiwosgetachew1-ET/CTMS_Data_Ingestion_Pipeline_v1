@@ -1,14 +1,16 @@
 """Replay the ET-v1 catch-up worksheet against the disposable development stack."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 import csv
 from datetime import date
 from hashlib import sha256
 import json
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from confluent_kafka import TopicPartition
 import orjson
@@ -16,10 +18,10 @@ import psycopg
 from psycopg import sql
 
 from benchmarks.consumer_interruption import group_reader
-from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
+from benchmarks.phase4 import deliver
+from ctms_producer.pipeline.demo import BANKS, DSN, SCHEMA
 from ctms_producer.pipeline.planner import ROOT, TOPICS, register
 from ctms_producer.pipeline.reconciliation import import_report
-from ctms_producer.pipeline.worker import process
 
 # 50 divides even the smallest cohort (B03 corporate: 50 already acknowledged).
 DIVISOR = 50
@@ -117,15 +119,35 @@ def land_window(conn, reader, starts, ends, expected):
     checkpoint(reader, ends)
 
 
-def drill(conn, root, run_id):
+def send_cohort(pool, schema, root, events, bank_groups):
+    # Each batch keeps transaction submissions ahead of their dependent features.
+    tasks = []
+    for banks in bank_groups:
+        submissions = [event["submission_id"] for event in events if event["bank_id"] in banks]
+        tasks.append(pool.submit(deliver, schema, root, submissions))
+    intervals = [task.result() for task in tasks]
+    if len(intervals) == 1:
+        return None
+    overlap = min(end for _, end, _ in intervals) - max(start for start, _, _ in intervals)
+    if overlap <= 0:
+        raise RuntimeError("ET-v1 worker deliveries did not overlap")
+    return overlap
+
+
+def drill(conn, root, run_id, workers=1, fixture_id=None):
+    if workers not in (1, 2):
+        raise ValueError("expected one or two ET-v1 workers")
+    fixture_id = fixture_id or run_id
+    bank_groups = [BANKS[:3]] if workers == 1 else [BANKS[:1], BANKS[1:3]]
+    schema, = conn.execute("SELECT current_schema()").fetchone()
     profile = read_profile()
     expected = {}
     # Catalog order puts each transaction submission before its dependent features.
-    cohorts = [[stage_feed(root, run_id, bank, topic, profile[bank, topic], version, expected)
+    cohorts = [[stage_feed(root, fixture_id, bank, topic, profile[bank, topic], version, expected)
                 for bank in BANKS[:3] for topic in TOPICS] for version in (1, 2, 3)]
     totals = [sum(e["expected_rows"] for e in events) for events in cohorts]
     conn.execute("CREATE TEMP TABLE landed (topic text, wire_key text, bank text, value jsonb, PRIMARY KEY(topic,wire_key))")
-    producer = new_producer()
+    recovery_overlap = []
     with closing(group_reader(run_id)) as reader:
         partitions = []
         for topic in TOPICS:
@@ -137,20 +159,21 @@ def drill(conn, root, run_id):
         reader.assign([TopicPartition(t, p, n) for (t, p), n in starts.items()])
         checkpoint(reader, starts)
         window_start, = conn.execute("SELECT clock_timestamp()").fetchone()
-        for version, events in enumerate(cohorts, 1):
-            for event in events:
-                register(conn, root, event, BANKS)
-            if version == 2:
-                pending, = conn.execute("SELECT sum((descriptor->>'expected_rows')::int) FROM submissions "
-                                        "WHERE state='pending' AND version=2 AND acknowledged=0").fetchone()
-                middle = high_offsets(reader, partitions)
-                if pending != totals[1] or sum(middle.values()) - sum(starts.values()) != totals[0]:
-                    raise RuntimeError("recovery boundary differs from the worksheet")
-                send_start = monotonic()
-            for event in events:
-                if not process(conn, root, event["submission_id"], producer, BANKS):
-                    raise RuntimeError(f"worker failed to finish {event['submission_id']}")
-        send_seconds = monotonic() - send_start
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+            for version, events in enumerate(cohorts, 1):
+                for event in events:
+                    register(conn, root, event, BANKS)
+                if version == 2:
+                    pending, = conn.execute("SELECT sum((descriptor->>'expected_rows')::int) FROM submissions "
+                                            "WHERE state='pending' AND version=2 AND acknowledged=0").fetchone()
+                    middle = high_offsets(reader, partitions)
+                    if pending != totals[1] or sum(middle.values()) - sum(starts.values()) != totals[0]:
+                        raise RuntimeError("recovery boundary differs from the worksheet")
+                    send_start = monotonic()
+                overlap = send_cohort(pool, schema, root, events, bank_groups)
+                if version >= 2 and overlap is not None:
+                    recovery_overlap.append(overlap)
+            send_seconds = monotonic() - send_start
         ends = high_offsets(reader, partitions)
         if sum(ends.values()) - sum(starts.values()) != sum(totals):
             raise RuntimeError("Kafka offset window differs from combined catch-up demand")
@@ -178,17 +201,21 @@ def drill(conn, root, run_id):
         if (feed["status"], feed["covered_submissions"], feed["acknowledged"], counts[identity]) != (
                 "matched", 3, demand, demand):
             raise RuntimeError(f"unreconciled feed: {identity}")
-    return dict(run_id=run_id, scenario="ET-v1 catch-up", scale_divisor=DIVISOR, workers=1,
+    return dict(run_id=run_id, fixture_id=fixture_id, scenario="ET-v1 catch-up", scale_divisor=DIVISOR,
+                workers=workers, bank_groups=bank_groups, recovery_cohort_overlap_seconds=recovery_overlap,
                 already_acknowledged=totals[0], pending_before_recovery=totals[1], new_rows=totals[2],
                 recovery_acknowledgements=sum(totals[1:]), landed_rows=sum(counts.values()),
                 verified_chunk_receipts=receipts, matched_feeds=len(matched), final_lag=0,
-                recovery_send_seconds=send_seconds, synthetic_drain_seconds=drain_seconds)
+                recovery_send_seconds=send_seconds, recovery_rows_per_second=sum(totals[1:]) / send_seconds,
+                synthetic_drain_seconds=drain_seconds)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isolated-dev", action="store_true", required=True)
-    parser.parse_args()
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--fixture-id", type=UUID, help="reuse a previous trial's synthetic keys and payloads")
+    args = parser.parse_args()
     run_id = uuid4().hex
     schema = sql.Identifier("et_catchup_" + run_id)
     with TemporaryDirectory() as tmp, psycopg.connect(DSN, autocommit=True) as conn:
@@ -196,7 +223,7 @@ if __name__ == "__main__":
         try:
             conn.execute(sql.SQL("SET search_path TO {}").format(schema))
             conn.execute(SCHEMA.read_text())
-            result = drill(conn, Path(tmp), run_id)
+            result = drill(conn, Path(tmp), run_id, args.workers, args.fixture_id.hex if args.fixture_id else run_id)
         finally:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
         print(json.dumps(result, indent=2))
