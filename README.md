@@ -47,6 +47,10 @@ On the isolated Compose stack, run `python3 -m benchmarks.consumer_interruption 
 
 The summary records the starting, resumed and final offsets, backlog at restart and reconciliation status. This drill covers interruption immediately after a successful group checkpoint. A crash between a sink write and an offset commit and production PySpark/Hudi recovery require separate evidence.
 
+### ET-v1 scaled catch-up
+
+For the three-bank Ethiopian planning scenario, run `python3 -m benchmarks.et_catchup --isolated-dev` on the isolated development stack. The replay reads the catch-up rows from the [planning worksheet](docs/workload-profiles.csv) at 1:50 scale. One checkpointing worker first delivers the previously acknowledged cohort while the synthetic consumer holds its starting offsets. At recovery, 14,280 records are already in Kafka, 28,560 are staged and pending, and 28,560 new rows are due. The consumer must land 71,400 unique key/value pairs across 18 feeds and reconcile three submissions per feed. Foundation reports recovery-send and synthetic-drain durations. Repeated text supplies the worksheet's serialized value sizes. Network compression, wall-clock deadlines and production consumer capacity require separate measurements.
+
 ### Sustained consumer lag
 
 On the isolated Compose stack, run `python3 -m benchmarks.consumer_lag --isolated-dev`. On one runner, a checkpointing worker delivers four one-row chunks per round for eight successive versions of a synthetic transaction. The consumer lands one record per round and commits its Kafka group offset. The broker end offset and group checkpoint must show backlogs of 3, 6, 9, 12, 15, 18, 21 and 24 records. The drill then lifts the read limit and checks for zero lag, all 32 chunk receipts, ordered Kafka and sink values, and a matched report for one distinct key. The summary records the offsets and time to drain the final 24 records. This measures a controlled backlog on the synthetic sink.

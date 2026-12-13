@@ -88,6 +88,13 @@ jobs:
           python3 -m benchmarks.consumer_lag --isolated-dev | tee consumer-lag-results.json
           echo '### Sustained consumer lag and catch-up' >> "$GITHUB_STEP_SUMMARY"
           cat consumer-lag-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Replay the reduced ET-v1 catch-up profile
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python3 -m benchmarks.et_catchup --isolated-dev | tee et-catchup-results.json
+          echo '### ET-v1 scaled catch-up' >> "$GITHUB_STEP_SUMMARY"
+          cat et-catchup-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
