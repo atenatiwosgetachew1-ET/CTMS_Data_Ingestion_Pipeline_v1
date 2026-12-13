@@ -73,6 +73,34 @@ Node-18 shares live resources with LinkX. Its read-only capacity observations de
 5. Guide assumptions of 35 × 11M transactions and one feature each yield about 770M messages/day before other feeds. A four-hour window needs about 53.5k/s and a two-hour window 107k/s. At 1.5 KB/message and 5:1 compression, budget roughly 231 GB/day on the wire and 4.85 TB of seven-day replicated fact data at RF=3 before overhead. Measure actual compression, ingress and consumer drain. The guide's 15k/s per process is a benchmark hypothesis.
 6. Investigate sustained worker CPU above 70%, pending age above 30 minutes or more than two missed cutoff days per week. Add workers when worker capacity limits throughput. At staging utilization above 70% expand storage or shorten verified retention. At PostgreSQL CPU or connection use above 60% inspect queries and pooling. If partition skew, quotas, broker storage, network or consumer lag limits the rate, throttle admission and resolve that constraint with its owner. Additional workers cannot provide database high availability or shorten a saturated consumer run.
 
+## Super-admin configuration and rollout
+
+**Owner decision.** Build the super-admin UI last, once the additional resources are available. Design CTMS operating settings for changes without a code release. The existing PostgreSQL-backed operator commands already support global and per-bank send limits and scoped pause/resume. Reuse those control paths when adding an authenticated admin API. The daily scheduler currently accepts one deadline for a business date. Per-feed schedule profiles and the UI are future work.
+
+| Planned setting or view | Recommended behavior |
+| --- | --- |
+| Workload and delivery targets | Start with normal-day, peak-burst and catch-up scenarios. For each bank/topic record expected rows, typical payload bytes, busiest arrival interval, cutoff, timezone and delivery deadline. Show inherited defaults and explicit overrides. Apply revised expectations to future business dates so previous lateness reports remain reproducible. |
+| Operating controls | Apply rate changes to new send allowances and pauses to new send authorizations. Apply changes to chunk sizing to newly generated manifests. When worker infrastructure exists, allow changes to desired concurrency within the capacity qualified for the target environment. Show when each change takes effect. |
+| Measured results | Display actual arrival, acknowledged throughput, broker headroom, consumer lag, drain and reconciliation from timestamped evidence. Show the configured target alongside the observed result. Keep consumer-owned Kafka settings and wire-contract changes under their existing ownership. |
+
+Recommended implementation: keep validated, versioned configuration in PostgreSQL. Record the actor, reason, scope, old and new values and effective time. Restore a prior configuration as a new revision. For capacity qualification, divide peak rows by available delivery seconds and test whether both checkpointed delivery and actual consumer drain meet the window with agreed headroom. Set production defaults after measuring the intended infrastructure.
+
+### Workload profile worksheet
+
+Use the [editable CSV worksheet](workload-profiles.csv) to agree on the workload before the target machines arrive. It includes the six contract topics for synthetic bank B01 in each scenario. Copy rows for more bank aliases or delivery windows. Keep aggregate counts, timestamps and source references in the worksheet. Blank means unknown. Enter zero only when confirmed.
+
+| Scenario | Gateway input | Consumer input |
+| --- | --- | --- |
+| Normal day | Count new rows per feed in a typical delivery window and measure mean serialized value bytes per row. | Identify the consumer run covering that window, its start and the deadline for landed data. |
+| Peak burst | Select the busiest shared interval across banks. Count each feed's arrivals during that same interval so the total represents concurrent demand. | Confirm the Kafka acknowledgement cutoff for inclusion in the intended run and the deadline for availability in the destination table. |
+| Catch-up | At a common recovery instant, count rows awaiting production. Add new arrivals expected before the same cutoff. | At that instant, count already acknowledged records awaiting landing. Record the time available to drain accumulated and incoming work. |
+
+Use offset-qualified timestamps with dates, and record the schedule timezone. The producer interval runs from availability of staged input or service recovery to its acknowledgement deadline. The consumer interval runs from when it can consume to the agreed landing deadline. Reference a gateway aggregate and a corresponding consumer run or test-table report. Identify forecast assumptions when measured counts are unavailable.
+
+For feeds sharing a window, sum **new rows + pending producer rows** to get producer demand. Consumer demand adds **already acknowledged but unlanded rows** to that total, assuming all forecast input is valid. Divide each total by its own available seconds to obtain the minimum average rows/s for that stage. Estimate serialized value bytes by multiplying each feed's producer demand by its mean value size before summing. Replay staggered arrivals and overlapping deadlines on the target cluster since an average can hide a late burst.
+
+For example, consider a synthetic catch-up window with 12,000 new rows, 6,000 waiting to be sent and 3,000 already acknowledged but unlanded. The producer needs 18,000 acknowledgements in its 300-second window, or 60 rows/s. The consumer needs to land 21,000 updates in its 600-second window, or 35 rows/s. Keep these illustrative inputs and [the hosted comparison workload](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/49117928367) separate from target-host measurements.
+
 ## Phase checklist
 
 Weeks follow design section 17 and assume one to two engineers. Record commit, fixture revision, deployment shape, measured results and reviewer for each exit gate. Overlapping weeks depend on the preceding evidence.
