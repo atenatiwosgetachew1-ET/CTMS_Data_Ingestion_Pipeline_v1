@@ -66,6 +66,13 @@ jobs:
           python3 -m benchmarks.postgres_interruption --isolated-dev | tee postgres-interruption-results.json
           echo '### PostgreSQL interruption after Kafka acknowledgement' >> "$GITHUB_STEP_SUMMARY"
           cat postgres-interruption-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Resume an interrupted synthetic consumer and reconcile its Kafka window
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 -m benchmarks.consumer_interruption --isolated-dev | tee consumer-interruption-results.json
+          echo '### Consumer interruption and reconciliation' >> "$GITHUB_STEP_SUMMARY"
+          cat consumer-interruption-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()

@@ -41,6 +41,12 @@ On the isolated Compose stack, run `python3 -m benchmarks.postgres_interruption 
 
 The summary reports the unresolved ordinal, checkpointed row count, Kafka sequence and time from the restart request to a usable database connection. The second record already landed, so this scenario requires reconciliation before an operator can resume the affected lane.
 
+### Consumer interruption drill
+
+On the isolated Compose stack, run `python3 -m benchmarks.consumer_interruption --isolated-dev`. The first consumer lands one update in a synthetic PostgreSQL sink, commits its Kafka group offset and exits abruptly. The producer delivers a correction while that consumer is down. A fresh consumer in the same group resumes at the broker-stored offset and drains the closed partition window. Foundation checks the landed sequence (12500, 12000, 777), compares the actual key digests and imports a report covering the two committed submissions and one distinct landed key.
+
+The summary records the starting, resumed and final offsets, backlog at restart and reconciliation status. This drill covers interruption immediately after a successful group checkpoint. A crash between a sink write and an offset commit and production PySpark/Hudi recovery require separate evidence.
+
 ### Run the checkpoint recovery drill on two development hosts
 
 Use the same revision on both hosts with the project dependencies installed, a common writable staging directory and a disposable PostgreSQL database and Kafka cluster reachable from both. Set `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER` on both hosts to the shared development endpoints. Provision the synthetic topics first. The broker must advertise a listener reachable from both hosts. Foundation rehearses the same drill using two sequential containers, a shared staging mount and the loopback Compose services on one Linux runner.
