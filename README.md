@@ -47,6 +47,10 @@ On the isolated Compose stack, run `python3 -m benchmarks.consumer_interruption 
 
 The summary records the starting, resumed and final offsets, backlog at restart and reconciliation status. This drill covers interruption immediately after a successful group checkpoint. A crash between a sink write and an offset commit and production PySpark/Hudi recovery require separate evidence.
 
+### Sustained consumer lag
+
+On the isolated Compose stack, run `python3 -m benchmarks.consumer_lag --isolated-dev`. On one runner, a checkpointing worker delivers four one-row chunks per round for eight successive versions of a synthetic transaction. The consumer lands one record per round and commits its Kafka group offset. The broker end offset and group checkpoint must show backlogs of 3, 6, 9, 12, 15, 18, 21 and 24 records. The drill then lifts the read limit and checks for zero lag, all 32 chunk receipts, ordered Kafka and sink values, and a matched report for one distinct key. The summary records the offsets and time to drain the final 24 records. This measures a controlled backlog on the synthetic sink.
+
 ### Worker clock skew
 
 On the isolated development stack, install the drill dependency with `python3 -m pip install time-machine==3.2.0` and run `python3 -m benchmarks.clock_skew --isolated-dev`. The drill uses two PostgreSQL sessions in one Python process. It shifts the original worker's Python wall clock ten minutes behind and the replacement's ten minutes ahead during their respective calls. PostgreSQL measures the five-second pre-send lease on its own clock. The drill checks early takeover, expired authorization and stale completion, then verifies the replacement's receipts and the ordered Kafka values 12500, 12000 and 777. Foundation publishes the result under **Worker clock skew and lease expiry**.

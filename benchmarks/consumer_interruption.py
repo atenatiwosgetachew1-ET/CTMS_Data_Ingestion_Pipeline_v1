@@ -53,11 +53,15 @@ def interrupt_after_checkpoint(schema, sid, partition, start):
         os._exit(LOSS_EXIT)
 
 
-def drill(conn, schema, root, sid):
-    newer = register_with_correction(conn, root, sid)
+def create_sink(conn):
     conn.execute("""CREATE TABLE landed (
         partition_id integer, kafka_offset bigint, wire_key text NOT NULL, amount numeric NOT NULL,
         PRIMARY KEY (partition_id, kafka_offset))""")
+
+
+def drill(conn, schema, root, sid):
+    newer = register_with_correction(conn, root, sid)
+    create_sink(conn)
     snapshot_offsets(root, BROKER)
     producer = new_producer()
     window_start, = conn.execute("SELECT clock_timestamp()").fetchone()
@@ -96,9 +100,15 @@ def drill(conn, schema, root, sid):
         if final.error or final.offset != end:
             raise RuntimeError(f"replacement failed to checkpoint the closed window: {final}")
 
+    evidence = reconcile_landed(conn, sid, window_start, window_end, [12500, 12000, 777], submissions=2)
+    return dict(run_id=sid, partition=partition, start_offset=start, resumed_offset=saved.offset,
+                final_offset=final.offset, backlog_at_restart=end - saved.offset, **evidence)
+
+
+def reconcile_landed(conn, sid, window_start, window_end, expected_amounts, *, submissions):
     landed = conn.execute("SELECT wire_key,amount FROM landed ORDER BY kafka_offset").fetchall()
     amounts = [amount for _, amount in landed]
-    if amounts != [12500, 12000, 777]:
+    if amounts != expected_amounts:
         raise RuntimeError(f"unexpected landed updates: {amounts}")
     keys = {sha256(key.encode()).digest() for key, _ in landed}
     produced = conn.execute("SELECT DISTINCT key_digest FROM delivered_keys").fetchall()
@@ -108,11 +118,10 @@ def drill(conn, schema, root, sid):
                 quarantined_rows=0, invalid_date_rows=0)
     report = dict(run_id=sid, window_start=window_start.isoformat(), window_end=window_end.isoformat(), feeds=[feed])
     result, = import_report(conn, report)
-    if (result["status"], result["covered_submissions"], result["acknowledged"]) != ("matched", 2, 3):
+    if (result["status"], result["covered_submissions"], result["acknowledged"]) != (
+            "matched", submissions, len(expected_amounts)):
         raise RuntimeError(f"unexpected consumer reconciliation: {result}")
-    return dict(run_id=sid, partition=partition, start_offset=start, resumed_offset=saved.offset,
-                final_offset=final.offset, backlog_at_restart=end - saved.offset,
-                landed_amounts=[int(amount) for amount in amounts], distinct_landed_keys=len(keys),
+    return dict(landed_amounts=[int(amount) for amount in amounts], distinct_landed_keys=len(keys),
                 producer_acknowledgements=result["acknowledged"], reconciliation=result["status"])
 
 

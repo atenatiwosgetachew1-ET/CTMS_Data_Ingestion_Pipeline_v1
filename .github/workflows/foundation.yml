@@ -81,6 +81,13 @@ jobs:
           python3 -m benchmarks.clock_skew --isolated-dev | tee clock-skew-results.json
           echo '### Worker clock skew and lease expiry' >> "$GITHUB_STEP_SUMMARY"
           cat clock-skew-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Grow and drain a synthetic consumer backlog across checkpointed chunks
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 -m benchmarks.consumer_lag --isolated-dev | tee consumer-lag-results.json
+          echo '### Sustained consumer lag and catch-up' >> "$GITHUB_STEP_SUMMARY"
+          cat consumer-lag-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
