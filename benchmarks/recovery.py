@@ -5,6 +5,8 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from time import monotonic, sleep
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -15,12 +17,17 @@ from psycopg import sql
 
 from ctms_producer.pipeline.claims import reserve
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
-from ctms_producer.pipeline.planner import checked_rows, register
+from ctms_producer.pipeline.planner import ROOT, checked_rows, register
 from ctms_producer.pipeline.worker import process_reserved
 
 
 TOPIC = "ctms.fact.transactions"
 LOSS_EXIT = 75
+
+
+def compose(*args):
+    subprocess.run(["docker", "compose", "-f", str(ROOT / "compose.yaml"), *args],
+                   cwd=ROOT, check=True, timeout=150, stdout=sys.stderr)
 
 
 def stage(root, sid, amounts=(12500, 12000)):
@@ -38,6 +45,13 @@ def stage(root, sid, amounts=(12500, 12000)):
     return dict(bank_id="B01", category="transactions", business_date="2026-11-01", event_id=sid,
                 submission_id=sid, submission_version=1, manifest_uri="manifest.json",
                 expected_rows=len(amounts), checksum_sha256=sha256(manifest).hexdigest())
+
+
+def register_with_correction(conn, root, sid):
+    register(conn, root, stage(root, sid), BANKS)
+    correction = stage(root / "correction", sid, amounts=(777,))
+    return register(conn, root, {**correction, "event_id": sid + "-v2", "submission_id": sid + "-v2",
+                                "submission_version": 2, "manifest_uri": "correction/manifest.json"}, BANKS)
 
 
 def consumer(broker):

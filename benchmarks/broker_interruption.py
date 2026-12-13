@@ -3,8 +3,6 @@ import argparse
 import json
 from multiprocessing import get_context
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import patch
@@ -13,17 +11,12 @@ from uuid import uuid4
 import psycopg
 from psycopg import sql
 
-from benchmarks.recovery import readback, snapshot_offsets, stage
+from benchmarks.recovery import compose, readback, register_with_correction, snapshot_offsets
 from ctms_producer.pipeline.claims import reserve
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
-from ctms_producer.pipeline.planner import ROOT, checked_rows, register
+from ctms_producer.pipeline.planner import checked_rows
 from ctms_producer.pipeline.recovery import release_unsent
 from ctms_producer.pipeline.worker import process
-
-
-def compose(*args):
-    subprocess.run(["docker", "compose", "-f", str(ROOT / "compose.yaml"), *args],
-                   cwd=ROOT, check=True, timeout=150, stdout=sys.stderr)
 
 
 def interrupted_worker(schema, root, sid):
@@ -47,11 +40,7 @@ def interrupted_worker(schema, root, sid):
 
 
 def drill(conn, schema, root, sid):
-    event = stage(root, sid)
-    register(conn, root, event, BANKS)
-    correction = stage(root / "correction", sid, amounts=(777,))
-    newer = register(conn, root, {**correction, "event_id": sid + "-v2", "submission_id": sid + "-v2",
-                                 "submission_version": 2, "manifest_uri": "correction/manifest.json"}, BANKS)
+    newer = register_with_correction(conn, root, sid)
     snapshot_offsets(root, BROKER)
     sender = get_context("spawn").Process(target=interrupted_worker, args=(schema, root, sid))
     sender.start()

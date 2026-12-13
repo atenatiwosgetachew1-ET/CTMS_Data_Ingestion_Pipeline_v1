@@ -35,6 +35,12 @@ On the isolated CTMS Compose stack, run `python3 -m benchmarks.broker_interrupti
 
 The drill restarts the same broker container, checks the run's Kafka offsets for the single acknowledged update, and releases the parked attempt only after the sender has exited and the failed update is confirmed absent. It then retries chunk 1 and delivers the correction. The Foundation summary records the partition, the observed sequence (12500, 12000, 777) and elapsed time from the broker restart request through the final commit. The distinct-host worker drill is scheduled with the future worker rollout.
 
+### PostgreSQL interruption drill
+
+On the isolated Compose stack, run `python3 -m benchmarks.postgres_interruption --isolated-dev`. The drill stops PostgreSQL after Kafka acknowledges chunk 1 and before its receipt is written. It checks the Kafka sequence during the outage, restarts the same database container and opens a fresh connection. The original chunk 0 receipt and the active chunk 1 attempt must survive. The original submission stays in `producing`, the correction stays pending, and both direct claims and queue discovery must block. The second Kafka readback must show exactly 12500 followed by 12000 for the test key.
+
+The summary reports the unresolved ordinal, checkpointed row count, Kafka sequence and time from the restart request to a usable database connection. The second record already landed, so this scenario requires reconciliation before an operator can resume the affected lane.
+
 ### Run the checkpoint recovery drill on two development hosts
 
 Use the same revision on both hosts with the project dependencies installed, a common writable staging directory and a disposable PostgreSQL database and Kafka cluster reachable from both. Set `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER` on both hosts to the shared development endpoints. Provision the synthetic topics first. The broker must advertise a listener reachable from both hosts. Foundation rehearses the same drill using two sequential containers, a shared staging mount and the loopback Compose services on one Linux runner.

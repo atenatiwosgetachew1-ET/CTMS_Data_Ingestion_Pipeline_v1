@@ -59,6 +59,13 @@ jobs:
           python3 -m benchmarks.broker_interruption --isolated-dev | tee broker-interruption-results.json
           echo '### Kafka broker interruption and recovery' >> "$GITHUB_STEP_SUMMARY"
           cat broker-interruption-results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Interrupt PostgreSQL after Kafka acknowledges an unfinished chunk
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          python3 -m benchmarks.postgres_interruption --isolated-dev | tee postgres-interruption-results.json
+          echo '### PostgreSQL interruption after Kafka acknowledgement' >> "$GITHUB_STEP_SUMMARY"
+          cat postgres-interruption-results.json >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
