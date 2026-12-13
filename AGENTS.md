@@ -8,4 +8,8 @@ This checkout shares a production VM with LinkX. Repository edits, lightweight s
 
 Use synthetic fixtures. Derive field names, keys and test expectations from the approved consumer contract. Track unresolved contract decisions in the handoff. Production Kafka topics belong to the consumer team.
 
+For every throughput or recovery result, name the host environment, worker topology and workload. GitHub Actions exercises the synthetic development stack. Report Phase 1 direct Kafka throughput separately from Phase 4 checkpointing worker throughput. Check expected values against Kafka readback, database receipts and consumer window evidence as appropriate. Actual consumer verification requires the consumer team's landing evidence.
+
+Keep Phase 4 open until representative measurements on the intended worker infrastructure support sizing and the delivery window. Commission cross-machine recovery when workers on two separate development servers are available. Record a two-container run on one runner as single-host evidence. Follow the [measurement requirements](docs/architecture-and-delivery.md#interpreting-test-results).
+
 At session end update the handoff with the branch, changes, commands actually run, results, open decisions and next executable task. Mark phase gates complete only when the evidence in the delivery checklist exists.

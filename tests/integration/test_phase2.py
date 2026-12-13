@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from confluent_kafka import Consumer, TopicPartition
+from confluent_kafka import Consumer, Producer, TopicPartition
 import psycopg
 from psycopg import sql
 
@@ -660,6 +660,37 @@ class PhaseTwoTest(unittest.TestCase):
         self.assertEqual(take_tokens(self.db, "B02", 1)[0], 0)
         self.assertEqual(self.db.execute("SELECT acknowledged,rejected FROM submissions WHERE id=%s",
                                          (sid,)).fetchone(), (2, 1))
+
+    def test_checkpoint_after_a_real_kafka_producer_queue_fills(self):
+        class LimitedProducer(Producer):
+            full_queue_events = 0
+
+            def produce(self, *args, **kwargs):
+                try:
+                    return super().produce(*args, **kwargs)
+                except BufferError:
+                    self.full_queue_events += 1
+                    raise
+
+        # The one-slot queue and batching delay keep the first update pending
+        # when the worker tries to submit the second update in the same chunk.
+        producer = LimitedProducer({"bootstrap.servers": BROKER, "enable.idempotence": True,
+                                    "allow.auto.create.topics": False, "queue.buffering.max.messages": 1,
+                                    "linger.ms": 3000, "message.timeout.ms": 15000})
+        reader = self.open_readback()
+        sid = register(self.db, self.root, self.event, BANKS)
+        self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+        self.assertGreater(producer.full_queue_events, 0)
+        self.assertEqual(self.db.execute(
+            "SELECT state,acknowledged,rejected FROM submissions WHERE id=%s", (sid,)
+        ).fetchone(), ("committed", 2, 0))
+        self.assertEqual(self.db.execute(
+            "SELECT ordinal,acknowledged,rejected FROM chunk_receipts WHERE submission_id=%s", (sid,)
+        ).fetchall(), [(0, 2, 0)])
+        deliveries = self.read_deliveries(*reader)
+        key = ("ctms.fact.transactions", "B01|T-001")
+        self.assertEqual(set(deliveries), {key})
+        self.assertEqual([row["transaction_amount"] for row in deliveries[key]], [12500, 12000])
 
     def test_pause_blocks_new_work_and_invalidates_existing_reservations(self):
         topic = "ctms.master.account"

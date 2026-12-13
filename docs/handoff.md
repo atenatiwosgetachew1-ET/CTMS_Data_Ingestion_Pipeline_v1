@@ -1,4 +1,14 @@
-# Session handoff · Phase 3
+# Session handoff · Phase 4 · Qualify scale
+
+**Resume here on `foundation/architecture-and-ci`.** Keep the production VM shared with LinkX available for repository work, lightweight checks and read-only observations. Run the synthetic stack, benchmarks and interruptions on isolated infrastructure. Scope every result to its host, workload and worker count. Phase 1 measures the direct Kafka producer. Phase 4 measures delivery with staging and PostgreSQL checkpoints. Production verification requires matching evidence from the actual consumer. See the [measurement requirements](architecture-and-delivery.md#interpreting-test-results).
+
+**Worker rollout decision.** Continue isolated resilience tests now. When the additional machines and workers are available, repeat comparable workloads on the intended servers and run the two-host recovery drill. Worker sizing, real consumer drain and the agreed delivery window remain open Phase 4 goals. The two-container recovery rehearsal measured one host.
+
+**Latest verified run.** At `1ceb598` the consumer interruption step and runner cleanup succeeded. Its assertions verified restart at the initial offset plus one, a backlog of two, and a final offset equal to the initial offset plus three. The synthetic sink landed 12500, 12000 and 777 in order for one key. Reconciliation matched three producer acknowledgements across two submissions. The run and jobs APIs confirmed success. Absolute partition offsets require the run summary. [Foundation run 21](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/49083480034)
+
+**Next executable task.** Verify the new full-queue integration test on the isolated Foundation runner. The test limits the native Kafka producer queue to one message and requires an observed queue-full error, a successful retry, one durable two-row receipt and ordered Kafka readback. Local checks passed with `python3 -m unittest discover -s tests -v` (14 offline tests), `python3 -m py_compile tests/integration/test_phase2.py`, `python3 scripts/generate-spec.py --check` and `git diff --check`. Track clock skew and sustained backpressure separately from this short saturation test.
+
+## Earlier session records
 
 **Phase 3 model assignment.** GPT-6.2 Astra with High reasoning for the control plane and completeness, with Extra High for unresolved concurrency and recovery review.
 
