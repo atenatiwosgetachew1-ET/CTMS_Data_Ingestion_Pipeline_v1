@@ -1,4 +1,4 @@
-"""Replay the ET-v1 catch-up worksheet against the disposable development stack."""
+"""Replay an ET-v1 worksheet scenario against the disposable development stack."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
@@ -31,17 +31,19 @@ TEXT_FIELDS = {"account": "acct_name", "customer_individual": "full_name",
                "features": "description_memo", "related_parties": "roles_description"}
 
 
-def read_profile():
+def read_profile(scenario="catch-up"):
     with (ROOT / "docs/workload-profiles.csv").open(newline="") as file:
-        rows = [r for r in csv.DictReader(file) if r["scenario"] == "catch-up"]
+        rows = [r for r in csv.DictReader(file) if r["scenario"] == scenario]
     feeds = {(r["bank"], r["topic"]): r for r in rows}
     if len(rows) != len(feeds) or set(feeds) != {(b, t) for b in BANKS[:3] for t in TOPICS}:
-        raise ValueError("expected the ET-v1 three-bank, six-topic catch-up profile")
+        raise ValueError(f"expected three banks and six topics in the ET-v1 {scenario} profile")
+    if scenario != "catch-up" and any(int(row[field]) != 0 for row in rows for field in COHORTS[:2]):
+        raise ValueError(f"{scenario} requires zero starting backlog")
     return feeds
 
 
-def stage_feed(root, run_id, bank, topic, profile, version, expected):
-    count, remainder = divmod(int(profile[COHORTS[version - 1]]), DIVISOR)
+def stage_feed(root, run_id, bank, topic, profile, version, expected, cohort=None):
+    count, remainder = divmod(int(profile[cohort or COHORTS[version - 1]]), DIVISOR)
     if remainder or count <= 0:
         raise ValueError(f"expected a positive, exactly scalable count for {bank}/{topic}/v{version}")
     day = date.fromisoformat(profile["producer_available_from"][:10]).isoformat()
@@ -134,17 +136,18 @@ def send_cohort(pool, schema, root, events, bank_groups):
     return overlap
 
 
-def drill(conn, root, run_id, workers=1, fixture_id=None):
+def drill(conn, root, run_id, workers=1, fixture_id=None, scenario="catch-up"):
     if workers not in (1, 2):
         raise ValueError("expected one or two ET-v1 workers")
     fixture_id = fixture_id or run_id
     bank_groups = [BANKS[:3]] if workers == 1 else [BANKS[:1], BANKS[1:3]]
     schema, = conn.execute("SELECT current_schema()").fetchone()
-    profile = read_profile()
+    profile = read_profile(scenario)
     expected = {}
+    fields = COHORTS if scenario == "catch-up" else ("new_rows",)
     # Catalog order puts each transaction submission before its dependent features.
-    cohorts = [[stage_feed(root, fixture_id, bank, topic, profile[bank, topic], version, expected)
-                for bank in BANKS[:3] for topic in TOPICS] for version in (1, 2, 3)]
+    cohorts = [[stage_feed(root, fixture_id, bank, topic, profile[bank, topic], version, expected, field)
+                for bank in BANKS[:3] for topic in TOPICS] for version, field in enumerate(fields, 1)]
     totals = [sum(e["expected_rows"] for e in events) for events in cohorts]
     conn.execute("CREATE TEMP TABLE landed (topic text, wire_key text, bank text, value jsonb, PRIMARY KEY(topic,wire_key))")
     recovery_overlap = []
@@ -160,6 +163,7 @@ def drill(conn, root, run_id, workers=1, fixture_id=None):
         checkpoint(reader, starts)
         window_start, = conn.execute("SELECT clock_timestamp()").fetchone()
         with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+            send_start = monotonic()
             for version, events in enumerate(cohorts, 1):
                 for event in events:
                     register(conn, root, event, BANKS)
@@ -176,7 +180,7 @@ def drill(conn, root, run_id, workers=1, fixture_id=None):
             send_seconds = monotonic() - send_start
         ends = high_offsets(reader, partitions)
         if sum(ends.values()) - sum(starts.values()) != sum(totals):
-            raise RuntimeError("Kafka offset window differs from combined catch-up demand")
+            raise RuntimeError("Kafka offset window differs from total scenario demand")
         drain_start = monotonic()
         land_window(conn, reader, starts, ends, expected)
         drain_seconds = monotonic() - drain_start
@@ -199,21 +203,28 @@ def drill(conn, root, run_id, workers=1, fixture_id=None):
         identity = feed["bank_id"], feed["topic"]
         demand = sum(int(profile[identity][field]) for field in COHORTS) // DIVISOR
         if (feed["status"], feed["covered_submissions"], feed["acknowledged"], counts[identity]) != (
-                "matched", 3, demand, demand):
+                "matched", len(cohorts), demand, demand):
             raise RuntimeError(f"unreconciled feed: {identity}")
-    return dict(run_id=run_id, fixture_id=fixture_id, scenario="ET-v1 catch-up", scale_divisor=DIVISOR,
-                workers=workers, bank_groups=bank_groups, recovery_cohort_overlap_seconds=recovery_overlap,
-                already_acknowledged=totals[0], pending_before_recovery=totals[1], new_rows=totals[2],
-                recovery_acknowledgements=sum(totals[1:]), landed_rows=sum(counts.values()),
-                verified_chunk_receipts=receipts, matched_feeds=len(matched), final_lag=0,
-                recovery_send_seconds=send_seconds, recovery_rows_per_second=sum(totals[1:]) / send_seconds,
-                synthetic_drain_seconds=drain_seconds)
+    result = dict(run_id=run_id, fixture_id=fixture_id, scenario=f"ET-v1 {scenario}", scale_divisor=DIVISOR,
+                  workers=workers, bank_groups=bank_groups, new_rows=totals[-1], landed_rows=sum(counts.values()),
+                  verified_chunk_receipts=receipts, matched_feeds=len(matched), final_lag=0,
+                  synthetic_drain_seconds=drain_seconds)
+    if scenario == "catch-up":
+        result.update(already_acknowledged=totals[0], pending_before_recovery=totals[1],
+                      recovery_cohort_overlap_seconds=recovery_overlap, recovery_acknowledgements=sum(totals[1:]),
+                      recovery_send_seconds=send_seconds, recovery_rows_per_second=sum(totals[1:]) / send_seconds)
+    else:
+        result.update(already_acknowledged=0, pending_before_recovery=0, send_acknowledgements=totals[0],
+                      registration_and_send_seconds=send_seconds,
+                      registration_and_send_rows_per_second=totals[0] / send_seconds)
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isolated-dev", action="store_true", required=True)
     parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--scenario", choices=("catch-up", "normal-day", "peak-burst"), default="catch-up")
     parser.add_argument("--fixture-id", type=UUID, help="reuse a previous trial's synthetic keys and payloads")
     args = parser.parse_args()
     run_id = uuid4().hex
@@ -223,7 +234,8 @@ if __name__ == "__main__":
         try:
             conn.execute(sql.SQL("SET search_path TO {}").format(schema))
             conn.execute(SCHEMA.read_text())
-            result = drill(conn, Path(tmp), run_id, args.workers, args.fixture_id.hex if args.fixture_id else run_id)
+            result = drill(conn, Path(tmp), run_id, args.workers, args.fixture_id.hex if args.fixture_id else run_id,
+                           args.scenario)
         finally:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
         print(json.dumps(result, indent=2))

@@ -118,6 +118,15 @@ jobs:
           print(f"Recovery send on one runner: {one[rate]:,.0f} rows/s with one worker, "
                 f"{two[rate]:,.0f} with two ({change:+.1f}%).")
           PY
+      - name: Replay ET-v1 normal-day and peak-burst arrivals on one worker
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          for scenario in normal-day peak-burst; do
+            python3 -m benchmarks.et_catchup --isolated-dev --scenario "$scenario" | tee "et-$scenario-results.json"
+            echo "### ET-v1 scaled $scenario" >> "$GITHUB_STEP_SUMMARY"
+            cat "et-$scenario-results.json" >> "$GITHUB_STEP_SUMMARY"
+          done
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()
