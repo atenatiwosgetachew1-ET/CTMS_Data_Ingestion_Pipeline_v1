@@ -57,6 +57,21 @@ Foundation repeats ET-v1 on the same runner with two worker processes and the sa
 
 Use `python3 -m benchmarks.et_catchup --isolated-dev --scenario normal-day` or select `--scenario peak-burst`. Foundation runs each on one checkpointing worker, using its own schema and consumer group. Each trial starts the consumer at the broker end and registers one new submission per bank/topic. At 1:50 scale the normal evening has 28,560 new rows and the simultaneous peak has 57,120. Each must reconcile all 18 feeds, verify its chunk receipts and drain to zero lag. The send timer includes registration and worker startup, and the sink drain is timed separately. These replays use the worksheet volumes with all inputs staged at the start of delivery.
 
+### Repeat the hosted baseline on an isolated worker server
+
+Use the ET-v1 replay with the six disposable development topics and a development database that permits temporary drill schemas. The trial verifies every record added to its topic windows, so reserve those topics for the trial while it runs. With the local Compose stack the command uses loopback defaults. For separately hosted development services, set `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER` in the worker host's environment through the usual configuration channel. The coordinator, spawned delivery processes and synthetic consumer use those endpoints. The Kafka clients use the development stack's plaintext listener configuration.
+
+The following four commands use the fixture IDs and worker assignments from Foundation run 27. Run them sequentially from the checkout on the isolated worker host. Each trial creates a fresh schema and consumer group and reports its measured interval in JSON.
+
+```bash
+python3 -m benchmarks.et_catchup --isolated-dev --scenario normal-day --fixture-id b5b74ac73a174e45a6b25161aa28b779
+python3 -m benchmarks.et_catchup --isolated-dev --scenario peak-burst --fixture-id 2c337875f8cf4539be7c14836e2949f4
+python3 -m benchmarks.et_catchup --isolated-dev --fixture-id 28dc6127a91a4aff93c7e30f8a8eb296
+python3 -m benchmarks.et_catchup --isolated-dev --workers 2 --fixture-id 28dc6127a91a4aff93c7e30f8a8eb296
+```
+
+Keep the JSON with the tested commit, worker host and resource limits, location of staging, PostgreSQL and Kafka, concurrent load and broker disk/network measurements for the same interval. Check receipts, matched feeds and final lag before comparing elapsed times. Both worker processes in the fourth trial run on the same host. The two-host recovery drill and real consumer verification have their own evidence. [Hosted baseline](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/49479696347)
+
 ### Sustained consumer lag
 
 On the isolated Compose stack, run `python3 -m benchmarks.consumer_lag --isolated-dev`. On one runner, a checkpointing worker delivers four one-row chunks per round for eight successive versions of a synthetic transaction. The consumer lands one record per round and commits its Kafka group offset. The broker end offset and group checkpoint must show backlogs of 3, 6, 9, 12, 15, 18, 21 and 24 records. The drill then lifts the read limit and checks for zero lag, all 32 chunk receipts, ordered Kafka and sink values, and a matched report for one distinct key. The summary records the offsets and time to drain the final 24 records. This measures a controlled backlog on the synthetic sink.

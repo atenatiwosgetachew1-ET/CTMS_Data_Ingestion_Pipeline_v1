@@ -14,7 +14,7 @@ import psycopg
 from psycopg import sql
 
 from benchmarks.phase1 import synthetic_batches
-from ctms_producer.pipeline.demo import BANKS, DSN, SCHEMA, new_producer
+from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.limits import configure_limit
 from ctms_producer.pipeline.planner import TOPICS, register
 from ctms_producer.pipeline.worker import process
@@ -49,10 +49,10 @@ def stage_inputs(root):
     return events
 
 
-def deliver(schema, root, submissions):
-    with psycopg.connect(DSN, autocommit=True) as conn:
+def deliver(schema, root, submissions, *, dsn=DSN, broker=BROKER):
+    with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
-        producer = new_producer()
+        producer = new_producer(broker)
         started = monotonic()
         cpu_start = process_time()
         for sid in submissions:

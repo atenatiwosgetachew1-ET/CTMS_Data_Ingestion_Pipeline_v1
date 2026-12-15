@@ -19,8 +19,8 @@ from ctms_producer.pipeline.reconciliation import import_report
 from ctms_producer.pipeline.worker import process
 
 
-def group_reader(sid):
-    return Consumer({"bootstrap.servers": BROKER, "group.id": "consumer-drill-" + sid,
+def group_reader(sid, broker=BROKER):
+    return Consumer({"bootstrap.servers": broker, "group.id": "consumer-drill-" + sid,
                      "enable.auto.commit": False, "enable.auto.offset.store": False,
                      "allow.auto.create.topics": False, "auto.offset.reset": "error"})
 

@@ -7,6 +7,7 @@ from datetime import date
 from hashlib import sha256
 import json
 from multiprocessing import get_context
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -19,7 +20,7 @@ from psycopg import sql
 
 from benchmarks.consumer_interruption import group_reader
 from benchmarks.phase4 import deliver
-from ctms_producer.pipeline.demo import BANKS, DSN, SCHEMA
+from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA
 from ctms_producer.pipeline.planner import ROOT, TOPICS, register
 from ctms_producer.pipeline.reconciliation import import_report
 
@@ -121,12 +122,12 @@ def land_window(conn, reader, starts, ends, expected):
     checkpoint(reader, ends)
 
 
-def send_cohort(pool, schema, root, events, bank_groups):
+def send_cohort(pool, schema, root, events, bank_groups, *, dsn=DSN, broker=BROKER):
     # Each batch keeps transaction submissions ahead of their dependent features.
     tasks = []
     for banks in bank_groups:
         submissions = [event["submission_id"] for event in events if event["bank_id"] in banks]
-        tasks.append(pool.submit(deliver, schema, root, submissions))
+        tasks.append(pool.submit(deliver, schema, root, submissions, dsn=dsn, broker=broker))
     intervals = [task.result() for task in tasks]
     if len(intervals) == 1:
         return None
@@ -136,7 +137,7 @@ def send_cohort(pool, schema, root, events, bank_groups):
     return overlap
 
 
-def drill(conn, root, run_id, workers=1, fixture_id=None, scenario="catch-up"):
+def drill(conn, root, run_id, workers=1, fixture_id=None, scenario="catch-up", *, dsn=DSN, broker=BROKER):
     if workers not in (1, 2):
         raise ValueError("expected one or two ET-v1 workers")
     fixture_id = fixture_id or run_id
@@ -151,7 +152,7 @@ def drill(conn, root, run_id, workers=1, fixture_id=None, scenario="catch-up"):
     totals = [sum(e["expected_rows"] for e in events) for events in cohorts]
     conn.execute("CREATE TEMP TABLE landed (topic text, wire_key text, bank text, value jsonb, PRIMARY KEY(topic,wire_key))")
     recovery_overlap = []
-    with closing(group_reader(run_id)) as reader:
+    with closing(group_reader(run_id, broker)) as reader:
         partitions = []
         for topic in TOPICS:
             metadata = reader.list_topics(topic, timeout=10).topics[topic]
@@ -174,7 +175,7 @@ def drill(conn, root, run_id, workers=1, fixture_id=None, scenario="catch-up"):
                     if pending != totals[1] or sum(middle.values()) - sum(starts.values()) != totals[0]:
                         raise RuntimeError("recovery boundary differs from the worksheet")
                     send_start = monotonic()
-                overlap = send_cohort(pool, schema, root, events, bank_groups)
+                overlap = send_cohort(pool, schema, root, events, bank_groups, dsn=dsn, broker=broker)
                 if version >= 2 and overlap is not None:
                     recovery_overlap.append(overlap)
             send_seconds = monotonic() - send_start
@@ -229,13 +230,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     run_id = uuid4().hex
     schema = sql.Identifier("et_catchup_" + run_id)
-    with TemporaryDirectory() as tmp, psycopg.connect(DSN, autocommit=True) as conn:
+    dsn = os.environ.get("CTMS_DRILL_DSN", DSN)
+    broker = os.environ.get("CTMS_DRILL_BROKER", BROKER)
+    with TemporaryDirectory() as tmp, psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
         try:
             conn.execute(sql.SQL("SET search_path TO {}").format(schema))
             conn.execute(SCHEMA.read_text())
             result = drill(conn, Path(tmp), run_id, args.workers, args.fixture_id.hex if args.fixture_id else run_id,
-                           args.scenario)
+                           args.scenario, dsn=dsn, broker=broker)
         finally:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
         print(json.dumps(result, indent=2))
