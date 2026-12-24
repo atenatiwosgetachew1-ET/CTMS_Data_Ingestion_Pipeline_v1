@@ -17,8 +17,13 @@
   - `python3 -m py_compile` on the pipeline, benchmarks and integration modules;
   - `python3 scripts/generate-spec.py --check`, both new CLIs' `--help`, and `git diff --check`.
 - **LinkX isolation.** No CTMS services were running on the host and no CTMS ports were open. LinkX holds 80/443 under its own `/var/www` directories. Nothing was started on the VM.
-- **Not yet run.** The rollout and backfill integration tests and the planner lock have not run against PostgreSQL/Kafka. They need the next Foundation run.
-- **Next executable task.** Push the commit and check that the next Foundation run passes the three new integration tests and the existing suite. Then wait for the owner to announce the first isolated worker server for Phase 4.
+- **Hosted result.** `git push origin foundation/architecture-and-ci` published `f40e21d`. The Actions run and jobs APIs, polled with `curl`, show that [Foundation run 29](https://github.com/atenatiwosgetachew1-ET/CTMS_Data_Ingestion_Pipeline_v1/actions/runs/51545730530) succeeded. Every step passed, including:
+  - the PostgreSQL/Kafka integration step, which now contains the pilot/wave test and both backfill tests on top of the planner lock;
+  - all drills, benchmarks and ET-v1 replays, and teardown.
+
+  Throughput figures for this run were not transcribed, because the job summary needs a signed-in view. The run used the single-runner synthetic stack, so it adds no Phase 4 target-host evidence.
+- **Architecture overview.** `docs/CTMS_Architecture_Overview.pdf` is a 9-page plain-language summary of the components, data path, control plane, safety rules, environments, progress and open items. It is untracked. It was generated with reportlab from wheels unpacked into the session scratch directory, so nothing was installed on the host.
+- **Next executable task.** Wait for the owner to announce the first isolated worker server, then run the four 1:50 trials there for Phase 4. Phases 5–7 need real-bank approval and consumer agreement before any real data is used.
 
 **Target-host availability.** The owner confirmed that the isolated worker hardware is currently unavailable. Defer target-host measurements until the owner announces the first server. Foundation run 28 remains the latest hosted baseline. This handoff update was checked with `git status -sb` and `git diff --check`.
 
