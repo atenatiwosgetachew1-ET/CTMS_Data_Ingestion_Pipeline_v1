@@ -36,12 +36,6 @@ jobs:
           python3 -m benchmarks.phase4 --isolated-dev --workers 2 | tee phase4-two-workers-results.json
           echo '### Phase 4 two checkpointing workers' >> "$GITHUB_STEP_SUMMARY"
           cat phase4-two-workers-results.json >> "$GITHUB_STEP_SUMMARY"
-      - name: Profile one checkpointing worker by delivery stage
-        run: |
-          set -o pipefail
-          python3 -m benchmarks.profile_worker --isolated-dev --annotate | tee worker-profile.txt
-          echo '### Phase 4 worker profile (cProfile, one worker)' >> "$GITHUB_STEP_SUMMARY"
-          grep -v '^::' worker-profile.txt >> "$GITHUB_STEP_SUMMARY"
       - name: Rehearse checkpoint recovery in two worker containers
         run: |
           set -euo pipefail
@@ -133,6 +127,12 @@ jobs:
             echo "### ET-v1 scaled $scenario" >> "$GITHUB_STEP_SUMMARY"
             cat "et-$scenario-results.json" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Profile one checkpointing worker by delivery stage
+        run: |
+          set -o pipefail
+          python3 -m benchmarks.profile_worker --isolated-dev --annotate | tee worker-profile.txt
+          echo '### Phase 4 worker profile (cProfile, one worker)' >> "$GITHUB_STEP_SUMMARY"
+          grep -v '^::' worker-profile.txt >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         run: docker compose logs --tail 80
       - if: always()

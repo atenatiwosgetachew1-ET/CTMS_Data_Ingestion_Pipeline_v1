@@ -102,6 +102,7 @@ def run():
                 WHERE state='committed' AND rejected=0 AND acknowledged=(descriptor->>'expected_rows')::integer
             """).fetchone()
             expected = len(TRIAL_BANKS) * len(TOPICS) * ROWS_PER_FEED
+            acknowledged = int(acknowledged or 0)  # PostgreSQL sum() returns a Decimal.
             if acknowledged != expected:
                 raise RuntimeError(f"expected {expected} clean acknowledgements, found {acknowledged}")
         finally:
@@ -109,7 +110,7 @@ def run():
     stats = pstats.Stats(profiler)
     stages = stage_seconds(stats)
     return dict(workers=1, banks=TRIAL_BANKS, topics=list(TOPICS), rows_per_feed=ROWS_PER_FEED,
-                rows_per_chunk=ROWS_PER_CHUNK, global_limit_per_second=GLOBAL_RATE, acknowledged=int(acknowledged),
+                rows_per_chunk=ROWS_PER_CHUNK, global_limit_per_second=GLOBAL_RATE, acknowledged=acknowledged,
                 profiled_wall_seconds=round(elapsed, 4), profiled_rows_per_second=round(acknowledged / elapsed, 1),
                 stage_seconds=stages, unattributed_seconds=round(elapsed - sum(stages.values()), 4),
                 top_own_time=top_own_time(stats),
@@ -121,7 +122,12 @@ if __name__ == "__main__":
     parser.add_argument("--isolated-dev", action="store_true", required=True)
     parser.add_argument("--annotate", action="store_true", help="also print GitHub notice annotations")
     args = parser.parse_args()
-    result = run()
+    try:
+        result = run()
+    except Exception as exc:
+        if args.annotate:
+            print(f"::error title=Worker profile failed::{type(exc).__name__}: {str(exc)[:300]}")
+        raise
     print(json.dumps(result, indent=2))
     if args.annotate:
         wall = result["profiled_wall_seconds"]
