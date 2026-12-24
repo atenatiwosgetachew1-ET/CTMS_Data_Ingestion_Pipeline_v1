@@ -127,6 +127,26 @@ jobs:
             echo "### ET-v1 scaled $scenario" >> "$GITHUB_STEP_SUMMARY"
             cat "et-$scenario-results.json" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Publish throughput annotations
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          measures = [("phase1-results.json", "Phase 1 direct Kafka, one process", "messages_per_second"),
+                      ("phase4-results.json", "Phase 4 worker-only, one worker", "worker_messages_per_second"),
+                      ("phase4-two-workers-results.json", "Phase 4 worker-only, two workers", "worker_messages_per_second"),
+                      ("et-catchup-results.json", "ET-v1 catch-up recovery send, one worker", "recovery_rows_per_second"),
+                      ("et-catchup-two-results.json", "ET-v1 catch-up recovery send, two workers", "recovery_rows_per_second"),
+                      ("et-normal-day-results.json", "ET-v1 normal day incl. registration, one worker", "registration_and_send_rows_per_second"),
+                      ("et-peak-burst-results.json", "ET-v1 peak burst incl. registration, one worker", "registration_and_send_rows_per_second")]
+          lines = []
+          for name, label, key in measures:
+              try:
+                  lines.append(f"{label}: {json.loads(Path(name).read_text())[key]:,.0f}/s")
+              except (OSError, ValueError, KeyError, TypeError):
+                  lines.append(f"{label}: unavailable")
+          print("::notice title=Throughput on this GitHub runner::" + "; ".join(lines))
+          PY
       - name: Profile one checkpointing worker by delivery stage
         run: |
           set -o pipefail

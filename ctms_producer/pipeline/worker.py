@@ -1,9 +1,9 @@
 """Deliver ordered chunks with durable acknowledgement checkpoints."""
 from collections import Counter
 from hashlib import sha256
-import json
 from time import monotonic
 
+import orjson
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
@@ -14,13 +14,43 @@ from .planner import TOPICS, checked_rows
 
 
 class TransactionDates:
-    def __init__(self, conn):
+    """Feature references for one chunk, loaded in one query when the chunk starts.
+
+    An ID that is absent from that snapshot is looked up again per row, so a missing reference
+    behaves exactly as before.
+    """
+
+    def __init__(self, conn, bank=None, transaction_ids=()):
         self.conn = conn
+        self.bank = bank
+        self.known = {}
+        ids = sorted(set(transaction_ids))
+        if bank is not None and ids:
+            self.known = dict(conn.execute(
+                "SELECT transaction_id, stamp FROM transaction_dates WHERE bank=%s AND transaction_id = ANY(%s)",
+                (bank, ids)).fetchall())
 
     def get(self, identity):
+        bank, transaction_id = identity
+        if bank == self.bank and transaction_id in self.known:
+            return self.known[transaction_id]
         row = self.conn.execute("SELECT stamp FROM transaction_dates WHERE bank=%s AND transaction_id=%s",
                                 identity).fetchone()
         return row[0] if row else None
+
+
+def referenced_transactions(rows, encoder):
+    """Best-effort transaction IDs for prefetching; rows that cannot be read here fall back per row."""
+    columns = [c for c in ("transaction_id", *encoder.aliases) if encoder.aliases.get(c, c) == "transaction_id"]
+    ids = set()
+    for raw in rows:
+        try:
+            source = orjson.loads(raw)
+        except orjson.JSONDecodeError:
+            continue
+        if isinstance(source, dict):
+            ids.update(v.strip() for c in columns if isinstance(v := source.get(c), str))
+    return ids
 
 
 def process(conn, root, submission_id, producer, allowed_banks):
@@ -32,8 +62,12 @@ def process(conn, root, submission_id, producer, allowed_banks):
 
 def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows, allowance):
     """The caller commits this evidence only after all deliveries have drained."""
-    refs = TransactionDates(conn)
+    if encoder.spec["table"] == "feature":
+        refs = TransactionDates(conn, encoder.bank, referenced_transactions(rows, encoder))
+    else:
+        refs = TransactionDates(conn)
     key_digests = set()
+    staged_dates = {}  # Last occurrence wins, as the previous per-row upsert did.
     counts = Counter()
     field_issues = Counter()
     errors = []
@@ -70,10 +104,14 @@ def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows, all
         counts["sent"] += 1
         key_digests.add(sha256(msg.key).digest())
         if topic == "ctms.fact.transactions":
-            row = json.loads(msg.value)
-            conn.execute("INSERT INTO staged_transaction_dates VALUES (%s,%s,%s) "
-                         "ON CONFLICT (submission_id,transaction_id) DO UPDATE SET stamp=EXCLUDED.stamp",
-                         (submission_id, row["transaction_id"], row["transaction_date_time"]))
+            row = orjson.loads(msg.value)
+            staged_dates[row["transaction_id"]] = row["transaction_date_time"]
+    if staged_dates:
+        conn.execute("""
+            INSERT INTO staged_transaction_dates (submission_id, transaction_id, stamp)
+            SELECT %s, transaction_id, stamp FROM unnest(%s::text[], %s::text[]) AS dates(transaction_id, stamp)
+            ON CONFLICT (submission_id, transaction_id) DO UPDATE SET stamp=EXCLUDED.stamp
+        """, (submission_id, list(staged_dates), list(staged_dates.values())))
     if key_digests:
         conn.execute("""
             INSERT INTO delivered_keys (submission_id, key_digest)
