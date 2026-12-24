@@ -200,6 +200,31 @@ Only deliveries wholly inside the window supply complete evidence. Overlapping s
 
 The hosted integration test `test_full_business_day` exercises all 35 banks and six topics across the 07:00 and 19:00 synthetic reporting windows. It builds the consumer counts from Kafka readback and checks every feed's final arrival, delivery, and report coverage, including a correction omitted from the second report.
 
+## Synthetic pilot and onboarding review
+
+These commands prepare the Phase 5 and 6 evidence review using synthetic banks only. Real pilot banks require owner approval and actual consumer evidence.
+
+On the isolated stack, review a cohort with
+`python3 -m ctms_producer.pipeline.rollout --isolated-dev pilot 2026-11-07 B01 B02`.
+A `pilot` names 2–3 distinct banks and covers 7 days ending on the given date. A `wave` names 5–8 banks and `fleet` all 35. Both cover 3 days. The review builds the expected bank × topic × day grid independently, so absent schedules, submissions and reports count against the cohort. Each feed must be scheduled, arrive by its deadline, commit with zero rejections and invalid dates, and have every submitted version covered by a matching consumer comparison. The command prints per-day issues and exits with status 1 until every reviewed day is complete and the last three are clean. A passing result means the cohort is ready for human review. It does not approve the next stage.
+
+## Synthetic historical backfill admission
+
+This command exercises the Phase 7 pacing rules. Running a real backfill requires consumer approval of ordering, pacing and verification, and human approval to execute.
+
+Give the coordinator one synthetic bank's complete, chronological history as a JSON array of gateway events whose manifests are staged beside it. Each lane's versions must be consecutive from 1. Run
+`python3 -m ctms_producer.pipeline.backfill --isolated-dev plan.json --backlog 0 --drain-per-second 500 --retention-seconds 604800 --reserve-seconds 86400`
+with current observations. Each invocation admits at most one complete calendar month by registering its submissions. While it decides, it holds the bank's exclusive registration lock, so ordinary gateway registration for that bank waits. Other banks proceed.
+
+The coordinator holds (exit status 1) when:
+
+- the bank has submissions outside the plan, a month is only partly registered, or a later month was registered first;
+- an admitted month is not yet committed with zero rejections and invalid dates and matched by a covering consumer comparison for every version;
+- the bank has no send limit below a configured global limit, which reserves live capacity, or the drain rate is zero;
+- sending at the bank limit and then draining the existing backlog plus the month at the given rate, plus the reserve, would reach the retention period.
+
+Retrying rechecks the staged descriptors of registered submissions. Once every month has reconciled cleanly, the result is `complete`. The hosted backfill tests cover each hold, the retention boundary, month-by-month admission and the registration lock.
+
 ## GitHub workflow
 
 Work on a feature branch, run the development check, and open a pull request to main. The Foundation workflow runs the same smoke check on a GitHub runner. Attach the relevant phase gate evidence and obtain human review before merge.

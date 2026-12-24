@@ -60,6 +60,8 @@ def register(conn, root, event, allowed_banks):
             by_id[tx_id] = version
         descriptor["transaction_dependencies"] = [dict(submission_id=k, version=by_id[k]) for k in sorted(by_id)]
     with conn.transaction():
+        # A historical month takes the exclusive form while checking and registering this bank.
+        conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext('ctms.bank_registration'),hashtext(%s))", (bank,))
         ensure_lane(conn, bank, topic)
         inserted = conn.execute(
             "INSERT INTO submissions(id,bank,topic,business_date,descriptor) VALUES (%s,%s,%s,%s,%s) "

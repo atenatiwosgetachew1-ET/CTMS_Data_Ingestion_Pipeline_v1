@@ -17,6 +17,7 @@ from confluent_kafka import Consumer, Producer, TopicPartition
 import psycopg
 from psycopg import sql
 
+from ctms_producer.pipeline.backfill import admit_next, plan_months
 from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.controls import lane_status, set_paused
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
@@ -24,6 +25,7 @@ from ctms_producer.pipeline.feeds import daily_report, schedule_day
 from ctms_producer.pipeline.limits import configure_limit, take_tokens
 from ctms_producer.pipeline.planner import ROOT, TOPICS, checked_rows, register
 from ctms_producer.pipeline.reconciliation import import_report, window_time
+from ctms_producer.pipeline.rollout import review
 from ctms_producer.pipeline.recovery import release_unsent
 from ctms_producer.pipeline.worker import process, process_reserved
 
@@ -276,6 +278,168 @@ class PhaseTwoTest(unittest.TestCase):
                 self.assertEqual(row["last_report_id"], "day-pm" if identity in (late, corrected) else "day-am")
                 self.assertEqual(row["last_report_version"], 2 if identity == corrected else 1)
                 self.assertEqual(row["last_report_status"], "mismatch" if identity == mismatch else "matched")
+
+    def test_pilot_week_and_wave_progression(self):
+        pilot = ["B01", "B02"]
+        wave = ["B03", "B04", "B05", "B06", "B07"]
+        producer = new_producer()
+        first = date.fromisoformat(self.event["business_date"])
+        examples = {}
+        for example in json.loads((ROOT / "tests/fixtures/wire-examples.json").read_text()):
+            examples.setdefault(example["topic"], example)
+        for index in range(7):
+            day = first + timedelta(days=index)
+            banks = pilot + (wave if index >= 4 else [])
+            start = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+            schedule_day(self.db, day, start + timedelta(hours=1))
+            reader = self.open_readback()
+            expected = {}
+            for bank in banks:
+                version = index + 1 if bank in pilot else index - 3
+                for topic, spec in TOPICS.items():
+                    example = examples[topic]
+                    value = {**example["value"], "bank_id": bank}
+                    if "transaction_id" in value:
+                        value.update(transaction_id=f"T-{index}", transaction_date_time=f"{day}T05:00:00Z")
+                    event = self.stage(topic, [value], bank=bank, version=version)
+                    event["business_date"] = day.isoformat()
+                    if spec["table"] == "feature":
+                        event["transaction_dependencies"] = [
+                            dict(submission_id=f"{bank}-transactions-v{version}-submission", version=version)]
+                    sid = register(self.db, self.root, event, BANKS)
+                    self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+                    if "account_open_date" in value:
+                        value["account_open_date"] = "2019-03-15"
+                    key = "|".join(value[field] for field in spec["key"])
+                    expected[topic, key] = [value]
+            actual = self.read_deliveries(*reader)
+            self.assertEqual(actual, expected)
+            end = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+            feeds = [dict(bank_id=values[0]["bank_id"], topic=topic, business_date=day.isoformat(),
+                          distinct_landed_keys=1, quarantined_rows=0, invalid_date_rows=0)
+                     for (topic, _), values in actual.items()]
+            results = import_report(self.db, dict(run_id=f"sample-{day}", window_start=start.isoformat(),
+                                                  window_end=end.isoformat(), feeds=feeds))
+            self.assertTrue(all(r["status"] == "matched" for r in results))
+            if index == 5:
+                self.assertFalse(review(self.db, "pilot", pilot, day)["ready_for_review"])
+                self.assertFalse(review(self.db, "wave", wave, day)["ready_for_review"])
+        for stage, cohort in (("pilot", pilot), ("wave", wave)):
+            result = review(self.db, stage, cohort, day)
+            self.assertTrue(result["ready_for_review"], result)
+        self.assertFalse(review(self.db, "fleet", BANKS, day)["ready_for_review"])
+        correction = self.stage("ctms.master.account", [], bank=wave[0], version=4)
+        correction["business_date"] = day.isoformat()
+        register(self.db, self.root, correction, BANKS)
+        issues = review(self.db, "wave", wave, day)["days"][-1]["issues"]
+        self.assertEqual([(issue["bank"], issue["topic"]) for issue in issues],
+                         [(wave[0], "ctms.master.account")])
+        self.assertIn("unreconciled", issues[0]["reasons"])
+
+    def history_plan(self, bank, dates):
+        example = next(e["value"] for e in json.loads((ROOT / "tests/fixtures/wire-examples.json").read_text())
+                       if e["topic"] == "ctms.master.account")
+        events = []
+        for version, day in enumerate(dates, start=1):
+            row = {**example, "bank_id": bank, "account_number": f"H-{version}"}
+            events.append({**self.stage("ctms.master.account", [row], bank=bank, version=version),
+                           "business_date": day})
+        return events
+
+    def deliver_and_reconcile(self, events, run_id):
+        producer = new_producer()
+        start = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+        for event in events:
+            self.assertTrue(process(self.db, self.root, event["submission_id"], producer, BANKS))
+        end = self.db.execute("SELECT clock_timestamp()").fetchone()[0]
+        feeds = [dict(bank_id=e["bank_id"], topic="ctms.master.account", business_date=e["business_date"],
+                      distinct_landed_keys=1, quarantined_rows=0, invalid_date_rows=0) for e in events]
+        results = import_report(self.db, dict(run_id=run_id, window_start=start.isoformat(),
+                                              window_end=end.isoformat(), feeds=feeds))
+        self.assertEqual([r["status"] for r in results], ["matched"] * len(events))
+
+    def test_backfill_admits_one_reconciled_month_at_a_time(self):
+        bank = "B09"
+        events = self.history_plan(bank, ["2026-09-05", "2026-09-20", "2026-10-03"])
+        september, october = events[:2], events[2:]
+        capacity = dict(backlog=0, drain_per_second=1, reserve_seconds=10)
+        registered = lambda: [sid for sid, in self.db.execute(
+            "SELECT id FROM submissions WHERE bank=%s ORDER BY version", (bank,))]
+
+        # The plan must be one bank's complete, chronological, consecutively versioned history.
+        self.assertEqual({m: [e["submission_id"] for e in c] for m, c in plan_months(events)[1].items()},
+                         {"2026-09": [e["submission_id"] for e in september],
+                          "2026-10": [october[0]["submission_id"]]})
+        for broken in ([events[1], events[0], events[2]], events[:1] + events[2:],
+                       events[:2] + [{**events[2], "bank_id": "B10"}], []):
+            with self.assertRaises(ValueError):
+                plan_months(broken)
+
+        # No admission without a bank allowance below the global limit and a measured drain rate.
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=3600, **capacity),
+                         {"state": "hold", "month": "2026-09", "reason": "missing_live_reserve_or_drain"})
+        configure_limit(self.db, "global", 100)
+        configure_limit(self.db, bank, 100)
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=3600, **capacity)["reason"],
+                         "missing_live_reserve_or_drain")
+        configure_limit(self.db, bank, 10)
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=3600,
+                                    **{**capacity, "drain_per_second": 0})["reason"],
+                         "missing_live_reserve_or_drain")
+        self.assertEqual(registered(), [])
+
+        # Two rows: one second to send at 10/s plus two seconds to drain at 1/s, plus 10 reserve seconds.
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=13, **capacity),
+                         {"state": "hold", "month": "2026-09", "reason": "retention_headroom"})
+        self.assertEqual(registered(), [])
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=14, **capacity),
+                         {"state": "admitted", "month": "2026-09", "expected_rows": 2})
+        self.assertEqual(registered(), [e["submission_id"] for e in september])
+
+        # The next month waits for delivery and a clean, covering consumer comparison.
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=14, **capacity),
+                         {"state": "hold", "month": "2026-09", "reason": "awaiting_clean_reconciliation"})
+        self.deliver_and_reconcile(september, "backfill-2026-09")
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=14, **capacity),
+                         {"state": "admitted", "month": "2026-10", "expected_rows": 1})
+        self.deliver_and_reconcile(october, "backfill-2026-10")
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=14, **capacity),
+                         {"state": "complete", "months": 2})
+
+        # A retry rechecks the staged descriptors of registered submissions.
+        tampered = [*events[:2], {**events[2], "expected_rows": 2}]
+        with self.assertRaisesRegex(ValueError, "conflicting submission"):
+            admit_next(self.db, self.root, tampered, retention_seconds=14, **capacity)
+
+        # Work registered outside the plan stops further admission for the bank.
+        extra = {**self.stage("ctms.master.customer_individual", [], bank=bank), "business_date": "2026-10-04"}
+        register(self.db, self.root, extra, BANKS)
+        self.assertEqual(admit_next(self.db, self.root, events, retention_seconds=14, **capacity),
+                         {"state": "hold", "reason": "bank_has_work_outside_history_plan"})
+
+    def test_backfill_holds_partial_month_and_excludes_concurrent_registration(self):
+        bank = "B10"
+        events = self.history_plan(bank, ["2026-09-05", "2026-09-20"])
+        configure_limit(self.db, "global", 100)
+        configure_limit(self.db, bank, 10)
+        capacity = dict(backlog=0, drain_per_second=1, retention_seconds=3600, reserve_seconds=10)
+        register(self.db, self.root, events[0], BANKS)
+        self.assertEqual(admit_next(self.db, self.root, events, **capacity),
+                         {"state": "hold", "month": "2026-09", "reason": "partial_month"})
+
+        # While a coordinator holds the bank's exclusive registration lock, gateway registration waits.
+        coordinator, gateway = self.operator_connection(), self.operator_connection()
+        gateway.execute("SET lock_timeout='200ms'")
+        with coordinator.transaction():
+            coordinator.execute("SELECT pg_advisory_xact_lock(hashtext('ctms.bank_registration'),hashtext(%s))",
+                                (bank,))
+            with self.assertRaises(psycopg.errors.LockNotAvailable):
+                register(gateway, self.root, events[1], BANKS)
+            other = {**self.stage("ctms.master.account", [], bank="B11"), "business_date": "2026-09-05"}
+            register(gateway, self.root, other, BANKS)
+        register(gateway, self.root, events[1], BANKS)
+        self.assertEqual(admit_next(self.db, self.root, events, **capacity),
+                         {"state": "hold", "month": "2026-09", "reason": "awaiting_clean_reconciliation"})
 
     def split_transaction_event(self):
         lines = (self.root / "transactions.jsonl").read_bytes().splitlines(keepends=True)
