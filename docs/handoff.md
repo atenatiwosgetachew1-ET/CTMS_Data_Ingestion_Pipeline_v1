@@ -16,7 +16,8 @@
   - Integration, not yet run: migrations (apply once, refuse an edited file, unknown versions, rollback compatibility, atomic failure); stop between chunks and resume on another worker; the service loop delivering, stopping and serving `/metrics`.
 - **Docs.** README "Deploy a producer worker" lists every variable. The runbooks now cover rollback and rotation against the real mechanisms. The migration authoring rules are in `pipeline/migrations/README.md`.
 - **Commands run on the LinkX VM.** Static only: offline unit tests, every command's `--help`, `py_compile`, workflow YAML parsing, `generate-spec.py --check` and `git diff --check`. Docker was not used on this host.
-- **Next executable task.** Push and confirm the integration suite and image step pass on Foundation. Then define alert rules and dashboards on the new metrics with operations, and run a rotation drill on the intended servers.
+- **Run 37** (`e778eeb`) passed, including `test_health_checks_report_each_condition_and_clear`. **Run 38** (`0b263ac`) passed the full integration suite, including the new migration, chunk-boundary and service tests. It then failed at the two-container recovery rehearsal: the new `.dockerignore` excluded `benchmarks/`, which `benchmarks/recovery.Dockerfile` copies from. The exclusion is removed.
+- **Next executable task.** Confirm the next Foundation run passes the rehearsal, the remaining drills and the image step. Then define alert rules and dashboards on the new metrics with operations, and run a rotation drill on the intended servers.
 
 **Session 2026-12-25 (continued) · Phase 8 health checks and runbook sections (Claude Opus 5.5).** On `foundation/architecture-and-ci`.
 
