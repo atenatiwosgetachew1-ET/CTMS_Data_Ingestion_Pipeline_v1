@@ -1,5 +1,16 @@
 # Session handoff · Phase 4 · Qualify scale
 
+**Session 2026-12-25 (continued) · Phase 8 health checks and runbook sections (Claude Opus 5.5).** On `foundation/architecture-and-ci`.
+
+- **Health command.** `ctms_producer/pipeline/health.py` (`check_health`) runs seven read-only checks in one repeatable-read snapshot: `paused_scopes`, `stalled_producing`, `parked`, `aged_pending`, `high_rejection`, `consumer_not_matched` and `recent_recoveries`. The defaults are 10 min without a receipt, 60 min pending, over 2% rejected and 7 days lookback. The CLI exits 1 when any check has rows. Producing submissions have no lease expiry, so "stalled" means no new chunk receipt since the later of delivery start and the last receipt.
+- **Test.** `test_health_checks_report_each_condition_and_clear` puts each check into its condition, asserts the exact rows, then clears them with looser thresholds, a later matched consumer report and a new receipt. It has not run yet; it needs the hosted stack.
+- **Runbooks.** `docs/runbooks.md` gains health checks with a first action for each, release rollback and credential rotation, each stating what exists today. Gaps found:
+  - there is no production configuration or secret loading (DSN and broker are hard-coded synthetic values in `demo.py`);
+  - there is no migration tool, and `schema.sql` is additive only;
+  - the producer has no structured logging or metrics.
+- **Commands run on the LinkX VM.** Static only: `py_compile`, the offline unit tests, `generate-spec.py --check` and `git diff --check`.
+- **Next executable task.** Push, confirm the integration suite passes with the health test, and record it here. Production configuration and secret loading is the largest code gap before the pilot.
+
 **Session 2026-12-25 · Phase 8 restore drill and draft runbooks (Claude Opus 5.5).** On `foundation/architecture-and-ci`. Phase 8 · Hand over; the AI guide recommends Astra High for review and Sol Medium for docs. Phase 4 tuning paused because hosted runs now exceed the provisional targets; target-host trials still wait for the first isolated server.
 
 - **Restore drill.** `benchmarks/restore_drill.py` delivers one synthetic submission, then backs up its schema with `pg_dump --format=custom --schema` inside the Compose PostgreSQL container and copies the staging tree. It delivers a correction past the backup, drops the schema and staging, and restores both. It pauses delivery globally, checks that the restored submissions and receipts equal the backup, and counts Kafka records beyond the restored receipts (expected 1). The gateway then re-stages and re-registers the correction, which must stay ineligible while paused. After resume Kafka must read 12500, 12000, 777, 777, with no older version after a newer one.

@@ -22,6 +22,7 @@ from ctms_producer.pipeline.claims import begin_delivery, reserve
 from ctms_producer.pipeline.controls import lane_status, set_paused
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.feeds import daily_report, schedule_day
+from ctms_producer.pipeline.health import check_health
 from ctms_producer.pipeline.limits import configure_limit, take_tokens
 from ctms_producer.pipeline.planner import ROOT, TOPICS, checked_rows, register
 from ctms_producer.pipeline.reconciliation import import_report, window_time
@@ -855,6 +856,60 @@ class PhaseTwoTest(unittest.TestCase):
         key = ("ctms.fact.transactions", "B01|T-001")
         self.assertEqual(set(deliveries), {key})
         self.assertEqual([row["transaction_amount"] for row in deliveries[key]], [12500, 12000])
+
+    def test_health_checks_report_each_condition_and_clear(self):
+        self.assertEqual(check_health(self.db), {name: [] for name in check_health(self.db)})
+        with self.assertRaisesRegex(ValueError, "unknown thresholds"):
+            check_health(self.db, stall_seconds=1)
+        topic = "ctms.master.account"
+        ids = {bank: register(self.db, self.root, self.stage(topic, [{"bank_id": bank, "account_number": "A1"}],
+                                                             bank=bank), BANKS)
+               for bank in ("B01", "B02", "B03", "B04")}
+        today = date.today()
+        self.db.execute("UPDATE submissions SET business_date=%s", (today,))
+        self.db.execute("UPDATE submissions SET registered_at=clock_timestamp()-interval '2 hours' WHERE id=%s",
+                        (ids["B01"],))
+        self.db.execute("UPDATE submissions SET state='producing', active_chunk=0, "
+                        "delivery_started_at=clock_timestamp()-interval '1 hour' WHERE id=%s", (ids["B02"],))
+        self.db.execute("UPDATE submissions SET state='parked', failure='synthetic failure' WHERE id=%s",
+                        (ids["B03"],))
+        self.db.execute("UPDATE submissions SET state='committed', acknowledged=97, rejected=3 WHERE id=%s",
+                        (ids["B04"],))
+        set_paused(self.operator_connection(), None, None, True, "health check drill")
+        self.db.execute("INSERT INTO chunk_recoveries (attempt,submission_id,ordinal,evidence) "
+                        "VALUES (%s,%s,0,'synthetic evidence')", (uuid.uuid4(), ids["B02"]))
+        self.db.execute("INSERT INTO consumer_runs (run_id,window_start,window_end,report) VALUES "
+                        "('r1',now()-interval '2 hours',now()-interval '1 hour','{}'),"
+                        "('r2',now()-interval '1 hour',now(),'{}')")
+        self.db.execute("INSERT INTO consumer_feed_results (run_id,bank,topic,business_date,result) "
+                        "VALUES ('r1','B04',%s,%s,'{\"status\": \"matched\"}'),"
+                        "('r2','B04',%s,%s,'{\"status\": \"mismatch\"}')", (topic, today, topic, today))
+
+        found = check_health(self.db)
+        self.assertEqual([(r["bank"], r["topic"], r["reason"]) for r in found["paused_scopes"]],
+                         [("*", "*", "health check drill")])
+        self.assertEqual([r["submission_id"] for r in found["stalled_producing"]], [ids["B02"]])
+        self.assertEqual([(r["submission_id"], r["failure"]) for r in found["parked"]],
+                         [(ids["B03"], "synthetic failure")])
+        self.assertEqual([r["submission_id"] for r in found["aged_pending"]], [ids["B01"]])
+        self.assertEqual([(r["submission_id"], float(r["rejection_rate"])) for r in found["high_rejection"]],
+                         [(ids["B04"], 0.03)])
+        self.assertEqual([(r["run_id"], r["status"]) for r in found["consumer_not_matched"]], [("r2", "mismatch")])
+        self.assertEqual([r["submission_id"] for r in found["recent_recoveries"]], [ids["B02"]])
+
+        # Looser thresholds clear the threshold-based checks; a later matched report clears the mismatch.
+        self.db.execute("INSERT INTO consumer_runs (run_id,window_start,window_end,report) "
+                        "VALUES ('r3',now(),now()+interval '1 hour','{}')")
+        self.db.execute("INSERT INTO consumer_feed_results (run_id,bank,topic,business_date,result) "
+                        "VALUES ('r3','B04',%s,%s,'{\"status\": \"matched\"}')", (topic, today))
+        loose = check_health(self.db, stall_minutes=120, pending_minutes=180, rejection_rate=0.05)
+        for name in ("stalled_producing", "aged_pending", "high_rejection", "consumer_not_matched"):
+            self.assertEqual(loose[name], [], name)
+        # A receipt counts as progress for a producing submission.
+        self.db.execute("INSERT INTO chunk_receipts (submission_id,ordinal,attempt,acknowledged,rejected) "
+                        "VALUES (%s,0,%s,1,0)", (ids["B02"], uuid.uuid4()))
+        self.assertEqual(check_health(self.db)["stalled_producing"], [])
+        self.assertEqual(self.db.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
 
     def test_pause_blocks_new_work_and_invalidates_existing_reservations(self):
         topic = "ctms.master.account"

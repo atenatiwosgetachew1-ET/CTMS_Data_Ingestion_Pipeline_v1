@@ -171,6 +171,14 @@ The status field `scope_paused` reports the selected control's own setting. `pau
 
 A pause blocks new reservations and invalidates matching pre-send tokens. A chunk already authorized to send can finish. Once all applicable pauses clear, workers can acquire fresh reservations under the usual version gate. PostgreSQL records each change of state with its scope, time, database user and optional reason in `lane_control_events`.
 
+## Check producer health
+
+```bash
+python3 -m ctms_producer.pipeline.health --isolated-dev
+```
+
+The command reads the control plane in one read-only snapshot and reports seven checks. They are paused scopes, producing submissions with no chunk receipt for 10 minutes, parked submissions, and pending work older than 60 minutes. They also cover committed submissions rejecting over 2% in the last 7 days, feeds whose latest consumer report is not `matched`, and recent manual chunk recoveries. It exits 1 when any check has rows. Override thresholds with `--stall-minutes`, `--pending-minutes`, `--rejection-rate` and `--lookback-days`. The [runbooks](docs/runbooks.md#check-producer-health) give the first action for each check.
+
 ## Limit Kafka send rates
 
 On the isolated stack with the current schema, set the combined allowance for all workers and, optionally, a lower allowance for a bank. Rates use messages per second across all topics. Each configured token bucket starts full and can hold one second of credit. Both the global and bank buckets must have credit for a send. The default is unlimited.
