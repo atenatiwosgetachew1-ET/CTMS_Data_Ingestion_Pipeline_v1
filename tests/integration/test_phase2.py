@@ -8,6 +8,10 @@ from pathlib import Path
 from threading import Barrier
 import shutil
 import tempfile
+import threading
+from urllib.parse import quote
+from urllib.request import urlopen
+import dataclasses
 import time
 import unittest
 from unittest.mock import patch
@@ -23,6 +27,10 @@ from ctms_producer.pipeline.controls import lane_status, set_paused
 from ctms_producer.pipeline.demo import BANKS, BROKER, DSN, SCHEMA, new_producer
 from ctms_producer.pipeline.feeds import daily_report, schedule_day
 from ctms_producer.pipeline.health import check_health
+from ctms_producer.pipeline.migrate import SchemaError, apply as apply_migrations, ensure_current, migrations, prepare, status as migration_status
+from ctms_producer.config import isolated_dev
+from ctms_producer.observability import METRICS, serve_metrics
+from ctms_producer.service import run as run_service
 from ctms_producer.pipeline.limits import configure_limit, take_tokens
 from ctms_producer.pipeline.planner import ROOT, TOPICS, checked_rows, register
 from ctms_producer.pipeline.reconciliation import import_report, window_time
@@ -856,6 +864,89 @@ class PhaseTwoTest(unittest.TestCase):
         key = ("ctms.fact.transactions", "B01|T-001")
         self.assertEqual(set(deliveries), {key})
         self.assertEqual([row["transaction_amount"] for row in deliveries[key]], [12500, 12000])
+
+    def schema_settings(self, **changes):
+        """Isolated settings whose connections use this test's schema."""
+        schema = self.db.execute("SELECT current_schema()").fetchone()[0]
+        dsn = DSN + "?options=" + quote(f"-csearch_path={schema}")
+        return dataclasses.replace(isolated_dev(self.root), pg_dsn=dsn, **changes)
+
+    def test_migrations_apply_once_and_refuse_drift(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
+        (directory / "0002_probe.sql").write_text("CREATE TABLE IF NOT EXISTS migration_probe (id integer);")
+        self.assertEqual(migration_status(self.db, directory)["pending"], ["0001_baseline", "0002_probe"])
+        with self.assertRaisesRegex(SchemaError, "not current"):
+            ensure_current(self.db, directory)
+        deployed = self.schema_settings(apply_schema=False)
+        with self.assertRaises(SchemaError):
+            prepare(self.db, deployed, directory)
+        self.assertEqual(apply_migrations(self.db, directory), ["0001_baseline", "0002_probe"])
+        self.assertEqual(apply_migrations(self.db, directory), [])
+        ensure_current(self.db, directory)
+        prepare(self.db, deployed, directory)
+        self.db.execute("SELECT count(*) FROM migration_probe")
+        actor, = self.db.execute("SELECT DISTINCT applied_by FROM schema_migrations").fetchone()
+        self.assertEqual(actor, self.db.execute("SELECT current_user").fetchone()[0])
+
+        (directory / "0002_probe.sql").write_text("CREATE TABLE IF NOT EXISTS migration_probe (id bigint);")
+        self.assertEqual(migration_status(self.db, directory)["changed"], ["0002_probe"])
+        with self.assertRaisesRegex(SchemaError, "refusing"):
+            apply_migrations(self.db, directory)
+        with self.assertRaises(SchemaError):
+            ensure_current(self.db, directory)
+        (directory / "0002_probe.sql").write_text("CREATE TABLE IF NOT EXISTS migration_probe (id integer);")
+        self.db.execute("INSERT INTO schema_migrations (version, checksum_sha256) VALUES ('0003_newer', 'x')")
+        self.assertEqual(migration_status(self.db, directory)["unknown"], ["0003_newer"])
+        with self.assertRaisesRegex(SchemaError, "unknown"):
+            apply_migrations(self.db, directory)
+        # A rolled-back release still runs on a schema migrated by a newer release.
+        ensure_current(self.db, directory)
+        # A failed migration leaves nothing behind.
+        self.db.execute("DELETE FROM schema_migrations WHERE version='0003_newer'")
+        (directory / "0003_broken.sql").write_text("CREATE TABLE half_done (id integer); SELECT no_such_function();")
+        with self.assertRaises(psycopg.Error):
+            apply_migrations(self.db, directory)
+        self.assertIsNone(self.db.execute("SELECT to_regclass('half_done')").fetchone()[0])
+        self.assertEqual(migration_status(self.db, directory)["pending"], ["0003_broken"])
+        self.assertEqual(migrations(directory)[-1][0], "0003_broken")
+
+    def test_worker_stops_between_chunks_and_another_resumes(self):
+        sid = register(self.db, self.root, self.split_transaction_event(), BANKS)
+        producer = new_producer()
+        first = reserve(self.db, sid)
+        self.assertFalse(process_reserved(self.db, self.root, first, producer, BANKS, should_stop=lambda: True))
+        state, attempt, reserved, active = self.db.execute(
+            "SELECT state,attempt,reserved_until,active_chunk FROM submissions WHERE id=%s", (sid,)).fetchone()
+        self.assertEqual((state, attempt, reserved, active), ("pending", None, None, None))
+        receipts = self.db.execute("SELECT ordinal FROM chunk_receipts WHERE submission_id=%s", (sid,)).fetchall()
+        self.assertEqual(receipts, [(0,)])
+        self.assertTrue(process(self.db, self.root, sid, producer, BANKS))
+        self.assertEqual(self.db.execute("SELECT state,acknowledged FROM submissions WHERE id=%s",
+                                         (sid,)).fetchone(), ("committed", 2))
+
+    def test_service_loop_delivers_until_stopped_and_exports_metrics(self):
+        topic = "ctms.master.account"
+        ids = [register(self.db, self.root, self.stage(topic, [{"bank_id": bank, "account_number": "A1"}],
+                                                       bank=bank), BANKS) for bank in ("B01", "B02")]
+        before = METRICS.value("ctms_submissions_committed_total", bank="B01", topic=topic)
+        stop = threading.Event()
+        self.assertEqual(run_service(self.schema_settings(), stop, max_submissions=2), 2)
+        states = self.db.execute("SELECT state FROM submissions WHERE id = ANY(%s)", (ids,)).fetchall()
+        self.assertEqual(states, [("committed",), ("committed",)])
+        self.assertEqual(METRICS.value("ctms_submissions_committed_total", bank="B01", topic=topic), before + 1)
+        self.assertEqual(METRICS.value("ctms_worker_up"), 0)
+        # An idle worker returns promptly once stopped.
+        stop.set()
+        self.assertEqual(run_service(self.schema_settings(), stop), 0)
+
+        server = serve_metrics(0, host="127.0.0.1")
+        self.addCleanup(server.shutdown)
+        with urlopen(f"http://127.0.0.1:{server.server_address[1]}/metrics", timeout=5) as response:
+            body = response.read().decode()
+            self.assertTrue(response.headers["Content-Type"].startswith("text/plain; version=0.0.4"))
+        self.assertIn(f'ctms_submissions_committed_total{{bank="B01",topic="{topic}"}}', body)
 
     def test_health_checks_report_each_condition_and_clear(self):
         self.assertEqual(check_health(self.db), {name: [] for name in check_health(self.db)})

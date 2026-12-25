@@ -25,7 +25,7 @@ Evidence to keep: the backup identity, restore start and finish times, the resto
 
 ## Check producer health
 
-Run `python3 -m ctms_producer.pipeline.health --isolated-dev`. It reads the control plane in one read-only snapshot and prints the rows that need attention for each check. It exits 1 if any check has rows, so a scheduler or monitor can alert on the exit code, and a dashboard can chart the same queries from `ctms_producer/pipeline/health.py`.
+Run `python3 -m ctms_producer.pipeline.health --env` (or `--isolated-dev` on the synthetic stack). It reads the control plane in one read-only snapshot and prints the rows that need attention for each check. It exits 1 if any check has rows, so a scheduler or monitor can alert on the exit code, and a dashboard can chart the same queries from `ctms_producer/pipeline/health.py`.
 
 | Check | Default threshold | Meaning and first action |
 | --- | --- | --- |
@@ -41,31 +41,28 @@ Per-day arrival and deadline status remains in `python3 -m ctms_producer.pipelin
 
 ## Roll back a producer release
 
-What exists today: workers are stateless Python processes. All delivery state is in PostgreSQL and staging. The drill image `benchmarks/recovery.Dockerfile` pins dependencies from `requirements.txt`, and `schema.sql` applies only additive, idempotent changes (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`). There is no migration tool and no production deployment package yet.
+Workers are stateless: all delivery state is in PostgreSQL and staging. The image is built from `Dockerfile` with pinned `requirements.txt`. Schema changes are versioned migrations recorded in `schema_migrations` with checksums (see [migration rules](../ctms_producer/pipeline/migrations/README.md)).
 
 1. **Pause** the scopes the release affects, or `global`, with a reason naming the release.
-2. **Wait for quiet:** `controls status` must show `producing: 0` for the scope. A chunk already authorized to send finishes first.
-3. **Stop the new workers** and start the previous version with the same configuration.
-4. **Keep the schema.** Do not drop columns or tables the new release added. The previous version ignores them, and receipts written by the new version remain valid evidence.
-5. **Check health** with the command above, then **resume** with a reason citing the rollback.
+2. **Stop the new workers** with SIGTERM. Each finishes its current chunk and exits; `controls status` must then show `producing: 0` for the scope.
+3. **Start the previous image** with the same environment.
+4. **Keep the schema.** Migrations are additive, so the previous release ignores new columns and tables, and receipts written by the new release remain valid evidence. Deployed commands accept versions applied by a newer release; `migrate status` lists them as `unknown`, and `migrate apply` from the older release refuses to run. Never delete `schema_migrations` rows.
+5. **Check health**, then **resume** with a reason citing the rollback.
 
-The contract revision (`spec/topics.json`) must not change in a producer-only rollback. A contract change is a consumer-coordinated release, not a rollback. Gap: a release that changes the schema non-additively needs a written forward-and-back migration and its own drill before it ships.
+The contract revision (`spec/topics.json`) must not change in a producer-only rollback; a contract change is a consumer-coordinated release.
 
 ## Rotate credentials
 
-What exists today: only synthetic, loopback credentials, hard-coded in `ctms_producer/pipeline/demo.py` for the isolated stack; the drills also read `CTMS_DRILL_DSN` and `CTMS_DRILL_BROKER`. Production configuration and secret loading do not exist yet. Before the pilot, workers must read the PostgreSQL DSN, Kafka credentials and staging access from a secret store, never from the repository.
+Workers read the PostgreSQL DSN and Kafka password from `CTMS_PG_DSN_FILE` and `CTMS_KAFKA_PASSWORD_FILE` (or the plain variables). They read them once at start, so a rotation is a rolling restart.
 
-The intended procedure, to be tested once production configuration exists:
-
-1. **Issue the new credential alongside the old one.** PostgreSQL: a new role password or role. Kafka: a new write-scoped credential from the consumer team, who own the topics. Staging: a new read credential from the gateway team.
-2. **Roll workers one at a time** onto the new credential. Workers hold no local delivery state, and a stopped worker's unfinished chunk is recovered by the usual procedure.
-3. **Confirm** with the health check and one committed submission per affected scope.
-4. **Revoke the old credential**, then confirm no worker or job still uses it.
+1. **Issue the new credential alongside the old one.** PostgreSQL: a new password or role. Kafka: a new write-scoped credential from the consumer team, who own the topics. Staging: new read access from the gateway team.
+2. **Update the mounted secret files**, then **restart workers one at a time** with SIGTERM. Each stops at a chunk boundary and its submission resumes on another worker.
+3. **Confirm** each restarted worker logs `worker_started`, its `ctms_worker_up` is 1, and a chunk commits for each affected scope.
+4. **Revoke the old credential**, then confirm no worker or job still connects with it.
 
 ## Still to write before operational acceptance
 
 - Recovery time and data-loss targets agreed with operations, and drill results measured against them on the intended servers.
 - Backup schedule, retention and off-host copy for PostgreSQL and staging, owned with the gateway team.
-- Production configuration and secret loading, then a rotation drill.
-- Alert routing and on-call ownership for the health checks; dashboards built on the same queries.
-- Worker logs and counters: the producer has no structured logging or metrics yet, so the health checks read the control plane only.
+- A rotation drill on the intended servers with real secret mounts.
+- Alert rules and routing for `ctms_worker_up`, delivery failures, last commit age and the health gauges; dashboards on the same metrics; on-call ownership.

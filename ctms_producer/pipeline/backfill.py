@@ -7,11 +7,11 @@ from pathlib import Path
 
 import psycopg
 
-from .demo import BANKS, DSN
+from .demo import BANKS
 from .planner import CATEGORIES, register
 
 
-def plan_months(events):
+def plan_months(events, *, registry=BANKS):
     if not isinstance(events, list) or not events:
         raise ValueError("provide the complete ordered event list for one synthetic bank")
     bank = events[0]["bank_id"]
@@ -23,7 +23,7 @@ def plan_months(events):
         day = date.fromisoformat(event["business_date"])
         category = event["category"]
         versions[category] += 1
-        if (bank not in BANKS or event["bank_id"] != bank or category not in CATEGORIES
+        if (bank not in registry or event["bank_id"] != bank or category not in CATEGORIES
                 or day < previous or event["submission_id"] in ids
                 or type(event["submission_version"]) is not int or event["submission_version"] != versions[category]
                 or type(event["expected_rows"]) is not int or event["expected_rows"] < 0):
@@ -34,9 +34,10 @@ def plan_months(events):
     return bank, months
 
 
-def admit_next(conn, root, events, *, backlog, drain_per_second, retention_seconds, reserve_seconds):
+def admit_next(conn, root, events, *, backlog, drain_per_second, retention_seconds, reserve_seconds,
+               registry=BANKS):
     """Use current synthetic observations. Each invocation admits at most one complete month."""
-    bank, months = plan_months(events)
+    bank, months = plan_months(events, registry=registry)
     if any(type(n) is not int or n < 0 for n in (backlog, drain_per_second, retention_seconds, reserve_seconds)):
         raise ValueError("capacity observations require nonnegative integers")
     with conn.transaction():
@@ -57,7 +58,7 @@ def admit_next(conn, root, events, *, backlog, drain_per_second, retention_secon
             return {"state": "hold", "reason": "bank_has_work_outside_history_plan"}
         # Check the immutable staged descriptors again on retry, before trusting a matching ID.
         for sid in existing:
-            register(conn, root, planned[sid], BANKS)
+            register(conn, root, planned[sid], registry)
         for month, cohort in months.items():
             present = [existing[e["submission_id"]] for e in cohort if e["submission_id"] in existing]
             if present:
@@ -82,23 +83,28 @@ def admit_next(conn, root, events, *, backlog, drain_per_second, retention_secon
             if seconds + reserve_seconds >= retention_seconds:
                 return {"state": "hold", "month": month, "reason": "retention_headroom"}
             for event in cohort:
-                register(conn, root, event, BANKS)
+                register(conn, root, event, registry)
             return {"state": "admitted", "month": month, "expected_rows": count}
     return {"state": "complete", "months": len(months)}
 
 
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     parser.add_argument("plan", type=Path, help="ordered JSON event array beside its staged manifests")
     for option in ("backlog", "drain-per-second", "retention-seconds", "reserve-seconds"):
         parser.add_argument("--" + option, required=True, type=int)
     args = parser.parse_args()
-    with psycopg.connect(DSN, autocommit=True) as conn:
+    settings = settings_from_args(parser, args)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         try:
             result = admit_next(conn, args.plan.parent, json.loads(args.plan.read_bytes()), backlog=args.backlog,
                                 drain_per_second=args.drain_per_second, retention_seconds=args.retention_seconds,
-                                reserve_seconds=args.reserve_seconds)
+                                reserve_seconds=args.reserve_seconds, registry=settings.banks)
         except (KeyError, ValueError, OSError) as exc:
             parser.error(str(exc))
         print(json.dumps(result))

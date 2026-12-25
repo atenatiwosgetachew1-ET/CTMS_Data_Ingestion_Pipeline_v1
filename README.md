@@ -171,13 +171,39 @@ The status field `scope_paused` reports the selected control's own setting. `pau
 
 A pause blocks new reservations and invalidates matching pre-send tokens. A chunk already authorized to send can finish. Once all applicable pauses clear, workers can acquire fresh reservations under the usual version gate. PostgreSQL records each change of state with its scope, time, database user and optional reason in `lane_control_events`.
 
+## Deploy a producer worker
+
+Every command takes either `--isolated-dev` (loopback Compose stack, synthetic banks, schema applied on demand) or `--env` (settings from the environment, with no fallback to development values). Deployed commands refuse to run until the control-plane schema is migrated.
+
+| Variable | Needed by | Meaning |
+| --- | --- | --- |
+| `CTMS_PG_DSN` or `CTMS_PG_DSN_FILE` | all | PostgreSQL connection string. Prefer the `_FILE` form with a mounted secret. The synthetic development password is rejected. |
+| `CTMS_BANKS` | all | Comma-separated registry of bank identifiers this deployment accepts. |
+| `CTMS_STAGING_ROOT` | all | Existing absolute path of the staging tree shared with the gateway. |
+| `CTMS_KAFKA_BOOTSTRAP` | worker | Kafka bootstrap servers. |
+| `CTMS_KAFKA_SECURITY_PROTOCOL` | worker | `SASL_SSL`, `SSL` or `SASL_PLAINTEXT`. `PLAINTEXT` also needs `CTMS_ALLOW_PLAINTEXT_KAFKA=1`. |
+| `CTMS_KAFKA_SASL_MECHANISM`, `CTMS_KAFKA_USERNAME`, `CTMS_KAFKA_PASSWORD` or `CTMS_KAFKA_PASSWORD_FILE` | worker with SASL | `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`, with the write-scoped credential issued by the consumer team. |
+| `CTMS_KAFKA_SSL_CA_LOCATION` | optional | CA bundle file for the broker certificates. |
+| `CTMS_WORKER_ID` | optional | Stable worker name for logs; defaults to host name and process ID. |
+| `CTMS_LOG_LEVEL` | optional | `DEBUG`, `INFO` (default), `WARNING` or `ERROR`. |
+| `CTMS_METRICS_PORT` | optional | Serve Prometheus metrics at `/metrics` on this port. |
+
+```bash
+python3 -m ctms_producer.pipeline.migrate --env status   # exit 1 while anything is pending or changed
+python3 -m ctms_producer.pipeline.migrate --env apply    # one transaction under an exclusive lock
+python3 -m ctms_producer.service --env                   # long-running worker
+docker build -t ctms-producer . && docker run --stop-timeout 60 --env-file worker.env ctms-producer
+```
+
+The worker logs one JSON object per line with identifiers, counts and durations only; row values and exception messages are never logged. SIGTERM stops it at the next chunk boundary, leaving the submission pending for any worker to resume. Metrics include acknowledged and rejected rows, committed chunks and chunk time per bank and topic, committed submissions, delivery failures, worker errors, last commit time and `ctms_worker_up`. `health --format prometheus` writes the control-plane checks as gauges for the node-exporter textfile collector. Schema changes follow [the migration rules](ctms_producer/pipeline/migrations/README.md).
+
 ## Check producer health
 
 ```bash
 python3 -m ctms_producer.pipeline.health --isolated-dev
 ```
 
-The command reads the control plane in one read-only snapshot and reports seven checks. They are paused scopes, producing submissions with no chunk receipt for 10 minutes, parked submissions, and pending work older than 60 minutes. They also cover committed submissions rejecting over 2% in the last 7 days, feeds whose latest consumer report is not `matched`, and recent manual chunk recoveries. It exits 1 when any check has rows. Override thresholds with `--stall-minutes`, `--pending-minutes`, `--rejection-rate` and `--lookback-days`. The [runbooks](docs/runbooks.md#check-producer-health) give the first action for each check.
+The command reads the control plane in one read-only snapshot and reports seven checks. They are paused scopes, producing submissions with no chunk receipt for 10 minutes, parked submissions, and pending work older than 60 minutes. They also cover committed submissions rejecting over 2% in the last 7 days, feeds whose latest consumer report is not `matched`, and recent manual chunk recoveries. It exits 1 when any check has rows; `--format prometheus` prints one gauge per check and always exits 0. Override thresholds with `--stall-minutes`, `--pending-minutes`, `--rejection-rate` and `--lookback-days`. The [runbooks](docs/runbooks.md#check-producer-health) give the first action for each check.
 
 ## Limit Kafka send rates
 

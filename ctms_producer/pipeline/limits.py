@@ -82,16 +82,21 @@ def admission_connection(worker_conn):
 
 
 if __name__ == "__main__":
-    from .demo import BANKS, DSN
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
-    parser.add_argument("scope", choices=("global", *BANKS))
+    add_environment_arguments(parser)
+    parser.add_argument("scope", metavar="global|BANK")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--set", type=int, dest="rate", metavar="MESSAGES_PER_SECOND")
     action.add_argument("--clear", action="store_true")
     args = parser.parse_args()
-    with psycopg.connect(DSN, autocommit=True) as conn:
+    settings = settings_from_args(parser, args)
+    if args.scope not in ("global", *settings.banks):
+        parser.error("scope must be global or a configured bank")
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         if args.clear or args.rate is not None:
             try:
                 configure_limit(conn, args.scope, args.rate)

@@ -6,11 +6,11 @@ import json
 import psycopg
 from psycopg.rows import dict_row
 
-from .demo import BANKS, DSN, SCHEMA
+from .demo import BANKS
 from .planner import TOPICS
 
 
-def schedule_day(conn, day, deadline):
+def schedule_day(conn, day, deadline, *, registry=BANKS):
     if deadline.utcoffset() is None:
         raise ValueError("deadline requires an explicit UTC offset")
     with conn.transaction():
@@ -21,7 +21,7 @@ def schedule_day(conn, day, deadline):
             CROSS JOIN unnest(%s::text[]) AS topics(topic)
             ORDER BY bank, topic
             ON CONFLICT DO NOTHING
-        """, (day, deadline, list(BANKS), list(TOPICS)))
+        """, (day, deadline, list(registry), list(TOPICS)))
         conflict = conn.execute("""
             SELECT 1 FROM feed_expectations WHERE business_date=%s AND deadline<>%s LIMIT 1
         """, (day, deadline)).fetchone()
@@ -74,19 +74,23 @@ def daily_report(conn, day):
 
 
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     parser.add_argument("day", type=date.fromisoformat, help="business date (YYYY-MM-DD)")
     parser.add_argument("--deadline", type=datetime.fromisoformat,
                         help="schedule this day's feeds with an offset-qualified arrival deadline")
     parser.add_argument("--check-overdue", action="store_true",
                         help="print feeds overdue while awaiting Transactions and exit 1 if any need attention")
     args = parser.parse_args()
-    with psycopg.connect(DSN, autocommit=True) as conn:
-        conn.execute(SCHEMA.read_text())
+    settings = settings_from_args(parser, args)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         try:
             if args.deadline is not None:
-                schedule_day(conn, args.day, args.deadline)
+                schedule_day(conn, args.day, args.deadline, registry=settings.banks)
             rows = daily_report(conn, args.day)
         except ValueError as exc:
             parser.error(str(exc))

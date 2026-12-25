@@ -135,6 +135,18 @@ jobs:
           echo '### Database and staging restore drill' >> "$GITHUB_STEP_SUMMARY"
           cat restore-drill-results.json >> "$GITHUB_STEP_SUMMARY"
           python3 -c "import json; r = json.load(open('restore-drill-results.json')); print('::notice title=Restore drill::' + '; '.join(f'{k}={r[k]}' for k in ('backup_seconds', 'restore_and_fence_seconds', 'restore_to_redelivered_seconds', 'kafka_records_beyond_backup', 'kafka_amounts')))"
+      - name: Build the producer worker image and check its configuration guard
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          docker build --quiet --tag ctms-producer:ci .
+          test "$(docker run --rm --entrypoint id ctms-producer:ci -u)" = 10001
+          docker run --rm --entrypoint python ctms-producer:ci -m ctms_producer.pipeline.migrate --help > /dev/null
+          # Without CTMS_* settings the worker must refuse to start and name the first missing variable.
+          if docker run --rm ctms-producer:ci 2> worker-config.err; then
+            echo "worker started without configuration" >&2; exit 1
+          fi
+          grep -q "CTMS_PG_DSN or CTMS_PG_DSN_FILE is required" worker-config.err
       - name: Publish throughput annotations
         if: ${{ !cancelled() }}
         run: |

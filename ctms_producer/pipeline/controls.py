@@ -4,20 +4,20 @@ import json
 
 import psycopg
 
-from .demo import BANKS, DSN
+from .demo import BANKS
 from .planner import TOPICS
 
 
-def scope_keys(bank, topic):
-    if bank is not None and bank not in BANKS:
+def scope_keys(bank, topic, registry=BANKS):
+    if bank is not None and bank not in registry:
         raise ValueError("unknown synthetic bank")
     if topic is not None and topic not in TOPICS:
         raise ValueError("unknown catalog topic")
     return (bank or "*", topic or "*")
 
 
-def lane_status(conn, bank, topic):
-    bank_key, topic_key = scope_keys(bank, topic)
+def lane_status(conn, bank, topic, *, registry=BANKS):
+    bank_key, topic_key = scope_keys(bank, topic, registry)
     row = conn.execute("""
         SELECT ARRAY(SELECT ARRAY[bank,topic] FROM delivery_lanes
                      WHERE bank IN ('*',%(bank)s) AND topic IN ('*',%(topic)s) AND paused
@@ -30,8 +30,8 @@ def lane_status(conn, bank, topic):
                 scope_paused=[bank_key, topic_key] in blockers, active_pauses=blockers)
 
 
-def set_paused(conn, bank, topic, paused, reason=None):
-    bank_key, topic_key = scope_keys(bank, topic)
+def set_paused(conn, bank, topic, paused, reason=None, *, registry=BANKS):
+    bank_key, topic_key = scope_keys(bank, topic, registry)
     if type(paused) is not bool:
         raise ValueError("expected a boolean pause state")
     with conn.transaction():
@@ -54,24 +54,31 @@ def set_paused(conn, bank, topic, paused, reason=None):
                 """, {"bank": bank_key, "topic": topic_key})
             conn.execute("INSERT INTO lane_control_events (bank,topic,paused,reason) VALUES (%s,%s,%s,%s)",
                          (bank_key, topic_key, paused, reason))
-        return {**lane_status(conn, bank, topic), "changed": prior != paused}
+        return {**lane_status(conn, bank, topic, registry=registry), "changed": prior != paused}
 
 
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     parser.add_argument("action", choices=("status", "pause", "resume"))
-    parser.add_argument("target", choices=("global", *BANKS, *TOPICS), metavar="global|BANK|TOPIC")
+    parser.add_argument("target", metavar="global|BANK|TOPIC")
     parser.add_argument("topic", choices=TOPICS, nargs="?", help="optional topic after a bank")
     parser.add_argument("--reason", help="optional note for the control event")
     args = parser.parse_args()
-    if args.topic and args.target not in BANKS:
+    settings = settings_from_args(parser, args)
+    if args.target not in ("global", *settings.banks, *TOPICS):
+        parser.error("target must be global, a configured bank or a catalog topic")
+    if args.topic and args.target not in settings.banks:
         parser.error("only a bank may be followed by a topic")
-    bank = args.target if args.target in BANKS else None
+    bank = args.target if args.target in settings.banks else None
     topic = args.target if args.target in TOPICS else args.topic
-    with psycopg.connect(DSN, autocommit=True) as conn:
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         if args.action == "status":
-            result = lane_status(conn, bank, topic)
+            result = lane_status(conn, bank, topic, registry=settings.banks)
         else:
-            result = set_paused(conn, bank, topic, args.action == "pause", args.reason)
+            result = set_paused(conn, bank, topic, args.action == "pause", args.reason, registry=settings.banks)
         print(json.dumps(result))

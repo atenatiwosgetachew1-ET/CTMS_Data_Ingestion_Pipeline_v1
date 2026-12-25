@@ -1,13 +1,15 @@
 """Deliver ordered chunks with durable acknowledgement checkpoints."""
 from collections import Counter
 from hashlib import sha256
-from time import monotonic
+import logging
+from time import monotonic, time
 
 import orjson
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from ctms_producer.contract.producer import Quarantine, TopicEncoder
+from ctms_producer.observability import METRICS, event, record_chunk
 from .claims import begin_delivery, reserve
 from .limits import SendAllowance, admission_connection
 from .planner import TOPICS, checked_rows
@@ -126,14 +128,23 @@ def send_chunk(conn, producer, encoder, topic, submission_id, ordinal, rows, all
     return counts, field_issues
 
 
-def process_reserved(conn, root, reservation, producer, allowed_banks):
+def delivery_failed(sid, ordinal, exc, *, bank=None, topic=None):
+    """The worker attempts to park the submission; ownership checks decide whether that update applies."""
+    METRICS.add("ctms_delivery_failures_total", 1, bank=bank or "unknown", topic=topic or "unknown")
+    event("delivery_failed", logging.ERROR, submission_id=sid, bank=bank, topic=topic, ordinal=ordinal,
+          failure=type(exc).__name__)
+
+
+def process_reserved(conn, root, reservation, producer, allowed_banks, *, should_stop=None):
+    """should_stop, if given, is checked after each committed chunk. Returning early leaves the submission
+    pending without an owner, so any worker resumes it at the next chunk."""
     if not conn.autocommit or conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires an idle autocommit connection")
     with admission_connection(conn) as admission:
-        return _process_reserved(conn, root, reservation, producer, allowed_banks, admission)
+        return _process_reserved(conn, root, reservation, producer, allowed_banks, admission, should_stop)
 
 
-def _process_reserved(conn, root, reservation, producer, allowed_banks, admission):
+def _process_reserved(conn, root, reservation, producer, allowed_banks, admission, should_stop=None):
     sid = reservation.submission_id
     while reservation is not None:
         chunk = conn.execute("""
@@ -162,11 +173,13 @@ def _process_reserved(conn, root, reservation, producer, allowed_banks, admissio
                 UPDATE submissions SET state='parked', active_chunk=%s, failure=%s, reserved_until=NULL
                 WHERE id=%s AND attempt=%s AND state='pending' AND reserved_until > clock_timestamp()
             """, (ordinal, type(exc).__name__, sid, reservation.attempt))
+            delivery_failed(sid, ordinal, exc)
             raise
         claim = begin_delivery(conn, reservation)
         if claim is None:
             return False
         bank, topic, day, descriptor = claim
+        chunk_started = monotonic()
         try:
             encoder = TopicEncoder(TOPICS[topic], bank, allowed_banks=allowed_banks, as_of=day)
             with conn.transaction():
@@ -209,8 +222,19 @@ def _process_reserved(conn, root, reservation, producer, allowed_banks, admissio
                 conn.execute("UPDATE submissions SET state='parked',failure=%s "
                              "WHERE id=%s AND attempt=%s AND state='producing'",
                              (type(exc).__name__, sid, reservation.attempt))
+            delivery_failed(sid, ordinal, exc, bank=bank, topic=topic)
             raise
+        seconds = monotonic() - chunk_started
+        record_chunk(bank, topic, counts["ack"], counts["rejected"], seconds, time())
+        event("chunk_committed", logging.DEBUG, submission_id=sid, bank=bank, topic=topic, ordinal=ordinal,
+              acknowledged=counts["ack"], rejected=counts["rejected"], seconds=round(seconds, 4))
         if last:
+            METRICS.add("ctms_submissions_committed_total", 1, bank=bank, topic=topic)
+            event("submission_committed", submission_id=sid, bank=bank, topic=topic,
+                  version=descriptor["submission_version"], acknowledged=ack, rejected=rejected)
             return True
+        if should_stop is not None and should_stop():
+            event("worker_stopping_between_chunks", submission_id=sid, ordinal=ordinal)
+            return False
         reservation = reserve(conn, sid)
     return False

@@ -5,7 +5,6 @@ from uuid import UUID
 
 import psycopg
 
-from .demo import DSN
 
 
 def release_unsent(conn, submission_id, ordinal, attempt, *, evidence):
@@ -29,8 +28,11 @@ def release_unsent(conn, submission_id, ordinal, attempt, *, evidence):
 
 
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     parser.add_argument("submission_id")
     parser.add_argument("ordinal", type=int)
     parser.add_argument("attempt", type=UUID)
@@ -38,7 +40,9 @@ if __name__ == "__main__":
     parser.add_argument("--confirmed-unsent", action="store_true", required=True)
     parser.add_argument("--evidence", required=True)
     args = parser.parse_args()
-    with psycopg.connect(DSN, autocommit=True) as conn:
+    settings = settings_from_args(parser, args)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         released = release_unsent(conn, args.submission_id, args.ordinal, args.attempt, evidence=args.evidence)
         print(json.dumps({"released": released}))
         raise SystemExit(0 if released else 1)

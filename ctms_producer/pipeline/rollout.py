@@ -5,15 +5,15 @@ import json
 
 import psycopg
 
-from .demo import BANKS, DSN
+from .demo import BANKS
 from .planner import TOPICS
 
 
-def review(conn, stage, banks, end_day):
-    sizes = {"pilot": range(2, 4), "wave": range(5, 9), "fleet": [len(BANKS)]}
+def review(conn, stage, banks, end_day, *, registry=BANKS):
+    sizes = {"pilot": range(2, 4), "wave": range(5, 9), "fleet": [len(registry)]}
     banks = sorted(banks)
     if (stage not in sizes or len(banks) not in sizes[stage] or len(set(banks)) != len(banks)
-            or not set(banks).issubset(BANKS)):
+            or not set(banks).issubset(registry)):
         raise ValueError("select a distinct cohort of 2–3 pilot banks, 5–8 wave banks or the full fleet")
     days = 7 if stage == "pilot" else 3
     first = end_day - timedelta(days=days - 1)
@@ -62,15 +62,20 @@ def review(conn, stage, banks, end_day):
 
 
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     parser.add_argument("stage", choices=("pilot", "wave", "fleet"))
     parser.add_argument("end_day", type=date.fromisoformat)
     parser.add_argument("banks", nargs="+")
     args = parser.parse_args()
-    with psycopg.connect(DSN) as conn:
+    settings = settings_from_args(parser, args)
+    with psycopg.connect(settings.pg_dsn) as conn:
+        prepare(conn, settings)
         try:
-            result = review(conn, args.stage, args.banks, args.end_day)
+            result = review(conn, args.stage, args.banks, args.end_day, registry=settings.banks)
         except ValueError as exc:
             parser.error(str(exc))
         print(json.dumps(result, indent=2))

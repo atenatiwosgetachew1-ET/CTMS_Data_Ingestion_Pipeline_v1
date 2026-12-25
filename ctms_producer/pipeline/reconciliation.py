@@ -8,7 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from .demo import BANKS, DSN, SCHEMA
+from .demo import BANKS
 from .planner import TOPICS
 
 
@@ -21,7 +21,7 @@ def window_time(value):
     return stamp.astimezone(UTC)
 
 
-def normalize_report(report):
+def normalize_report(report, *, registry=BANKS):
     if not isinstance(report, dict) or not isinstance(report.get("run_id"), str) or not report["run_id"].strip():
         raise ValueError("missing consumer run ID")
     start = window_time(report.get("window_start"))
@@ -30,7 +30,7 @@ def normalize_report(report):
         raise ValueError("invalid report window or feed list")
     feeds = {}
     for feed in report["feeds"]:
-        if not isinstance(feed, dict) or feed.get("bank_id") not in BANKS or feed.get("topic") not in tuple(TOPICS):
+        if not isinstance(feed, dict) or feed.get("bank_id") not in registry or feed.get("topic") not in tuple(TOPICS):
             raise ValueError("unknown report feed")
         if not isinstance(feed.get("business_date"), str):
             raise ValueError("missing business date")
@@ -86,9 +86,9 @@ def compare_feed(conn, feed, start, end):
     return {**feed, **evidence, "status": status, "discrepancies": discrepancies}
 
 
-def import_report(conn, report):
+def import_report(conn, report, *, registry=BANKS):
     """Atomically record the first comparison. Retries return its original evidence."""
-    report = normalize_report(report)
+    report = normalize_report(report, registry=registry)
     run_id = report["run_id"]
     start, end = window_time(report["window_start"]), window_time(report["window_end"])
     with conn.transaction():
@@ -114,15 +114,19 @@ def import_report(conn, report):
 
 
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     parser.add_argument("report", type=Path)
     args = parser.parse_args()
-    with psycopg.connect(DSN, autocommit=True) as conn:
-        conn.execute(SCHEMA.read_text())
+    settings = settings_from_args(parser, args)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         try:
             report = json.loads(args.report.read_bytes())
-            results = import_report(conn, report)
+            results = import_report(conn, report, registry=settings.banks)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         print(json.dumps({"run_id": report["run_id"], "feeds": results}, indent=2))

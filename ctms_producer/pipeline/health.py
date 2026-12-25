@@ -10,7 +10,6 @@ import json
 import psycopg
 from psycopg.rows import dict_row
 
-from .demo import DSN
 
 CHECKS = {
     # Operator pauses stay visible until resumed, with who paused them and why.
@@ -95,14 +94,30 @@ def check_health(conn, **thresholds):
     return results
 
 
+def prometheus(results):
+    """One gauge per check, for the node-exporter textfile collector or a push gateway."""
+    lines = ["# HELP ctms_health_attention_rows Control-plane rows needing attention, by health check.",
+             "# TYPE ctms_health_attention_rows gauge"]
+    lines += [f'ctms_health_attention_rows{{check="{name}"}} {len(rows)}' for name, rows in results.items()]
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
+    from ctms_producer.config import add_environment_arguments, settings_from_args
+    from .migrate import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-dev", action="store_true", required=True)
+    add_environment_arguments(parser)
     for name, default in DEFAULTS.items():
         parser.add_argument("--" + name.replace("_", "-"), type=type(default), default=default)
+    parser.add_argument("--format", choices=("json", "prometheus"), default="json")
     args = parser.parse_args()
+    settings = settings_from_args(parser, args)
     thresholds = {name: getattr(args, name) for name in DEFAULTS}
-    with psycopg.connect(DSN, autocommit=True) as conn:
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as conn:
+        prepare(conn, settings)
         results = check_health(conn, **thresholds)
-    print(json.dumps(results, default=str, indent=2))
-    raise SystemExit(int(any(results.values())))
+    print(prometheus(results) if args.format == "prometheus" else json.dumps(results, default=str, indent=2),
+          end="" if args.format == "prometheus" else "\n")
+    # The Prometheus form always exits 0 so a collector still records healthy zero values.
+    raise SystemExit(0 if args.format == "prometheus" else int(any(results.values())))

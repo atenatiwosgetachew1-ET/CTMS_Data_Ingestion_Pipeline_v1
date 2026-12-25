@@ -1,5 +1,23 @@
 # Session handoff · Phase 4 · Qualify scale
 
+**Session 2026-12-25 (continued) · deployable configuration, migrations, observability and worker service (Claude Opus 5.5).** On `foundation/architecture-and-ci`. The owner asked to make the Phase 8 gaps professional. All of it was built and checked offline; the integration tests need the hosted stack.
+
+- **Configuration** (`ctms_producer/config.py`). Every command now takes `--isolated-dev` or `--env`. With `--env`, settings come from `CTMS_*` variables and never fall back to development values:
+  - secrets can come from `*_FILE` mounts, and setting both forms of one secret is an error;
+  - the synthetic password is rejected, and PLAINTEXT Kafka needs an explicit opt-in;
+  - secrets never appear in `repr`, `describe()` or error messages;
+  - Kafka settings are required only by the worker, so operator commands run without Kafka credentials;
+  - library functions that embedded the synthetic bank list now take `registry=` (default unchanged).
+- **Migrations** (`ctms_producer/pipeline/migrate.py`). `schema.sql` is `0001_baseline`; later files go in `pipeline/migrations/NNNN_name.sql`. Each `apply` runs in one transaction under an advisory lock and records version, SHA-256, time and actor in `schema_migrations`. It refuses changed or unknown versions. With `--env`, commands refuse a schema with pending or changed migrations but accept newer additive ones, so a rollback keeps working. `--isolated-dev` still applies the schema on demand.
+- **Observability** (`ctms_producer/observability.py`, standard library only). Logs are JSON lines with allow-listed fields: row values and exception messages are never logged. Prometheus metrics are kept in-process and served at `/metrics`. The worker emits `chunk_committed`, `submission_committed` and `delivery_failed`. `health --format prometheus` writes gauges for the textfile collector.
+- **Worker service** (`ctms_producer/service.py`, `Dockerfile`). A continuous claim loop with idle back-off. On SIGTERM or SIGINT it stops at the next chunk boundary through a new `process_reserved(..., should_stop=)` hook, which leaves the submission pending with no owner. It exits on a broken database connection so the supervisor restarts it. The image runs as UID 10001. Foundation now builds it and checks that the non-root user and the configuration guard work.
+- **Tests.**
+  - Offline `tests/test_config_and_observability.py` (15 tests): settings, secret files, redaction, log allow-listing, metric rendering and escaping, migration naming. All 35 offline tests passed on this VM.
+  - Integration, not yet run: migrations (apply once, refuse an edited file, unknown versions, rollback compatibility, atomic failure); stop between chunks and resume on another worker; the service loop delivering, stopping and serving `/metrics`.
+- **Docs.** README "Deploy a producer worker" lists every variable. The runbooks now cover rollback and rotation against the real mechanisms. The migration authoring rules are in `pipeline/migrations/README.md`.
+- **Commands run on the LinkX VM.** Static only: offline unit tests, every command's `--help`, `py_compile`, workflow YAML parsing, `generate-spec.py --check` and `git diff --check`. Docker was not used on this host.
+- **Next executable task.** Push and confirm the integration suite and image step pass on Foundation. Then define alert rules and dashboards on the new metrics with operations, and run a rotation drill on the intended servers.
+
 **Session 2026-12-25 (continued) · Phase 8 health checks and runbook sections (Claude Opus 5.5).** On `foundation/architecture-and-ci`.
 
 - **Health command.** `ctms_producer/pipeline/health.py` (`check_health`) runs seven read-only checks in one repeatable-read snapshot: `paused_scopes`, `stalled_producing`, `parked`, `aged_pending`, `high_rejection`, `consumer_not_matched` and `recent_recoveries`. The defaults are 10 min without a receipt, 60 min pending, over 2% rejected and 7 days lookback. The CLI exits 1 when any check has rows. Producing submissions have no lease expiry, so "stalled" means no new chunk receipt since the later of delivery start and the last receipt.

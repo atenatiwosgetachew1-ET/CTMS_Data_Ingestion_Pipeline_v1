@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+**/__pycache__
+*.pyc
+docs
+tests
+benchmarks
+scripts
+*.pdf
+*.md
+!ctms_producer/**/*.md
