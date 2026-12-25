@@ -41,6 +41,14 @@ On the isolated Compose stack, run `python3 -m benchmarks.postgres_interruption 
 
 The summary reports the unresolved ordinal, checkpointed row count, Kafka sequence and time from the restart request to a usable database connection. The second record already landed, so this scenario requires reconciliation before an operator can resume the affected lane.
 
+### Database and staging restore drill
+
+On the isolated Compose stack, run `python3 -m benchmarks.restore_drill --isolated-dev`. The drill delivers one synthetic submission, then backs up its control-plane schema with `pg_dump --format=custom --schema` and copies the staging tree. Next it delivers a correction, so Kafka moves past the backup. It then drops the schema, deletes the staging tree and restores both from the backup. It pauses delivery globally before any worker can reserve work.
+
+The restored submissions and chunk receipts must match the backup exactly. Kafka readback must show one acknowledged record that the restored receipts do not describe. The gateway re-stages and re-registers the lost correction, and it must stay ineligible until the pause is lifted. After resuming, Kafka must read 12500, 12000, 777, 777: the same version again, never an older one after a newer one.
+
+The summary reports dump size, backup time, restore-and-fence time, time from restore start to redelivery, records beyond the backup and the control events. The operator procedure is in the [runbooks](docs/runbooks.md#restore-postgresql-and-staging-from-backup).
+
 ### Consumer interruption drill
 
 On the isolated Compose stack, run `python3 -m benchmarks.consumer_interruption --isolated-dev`. The first consumer lands one update in a synthetic PostgreSQL sink, commits its Kafka group offset and exits abruptly. The producer delivers a correction while that consumer is down. A fresh consumer in the same group resumes at the broker-stored offset and drains the closed partition window. Foundation checks the landed sequence (12500, 12000, 777), compares the actual key digests and imports a report covering the two committed submissions and one distinct landed key.

@@ -127,7 +127,16 @@ jobs:
             echo "### ET-v1 scaled $scenario" >> "$GITHUB_STEP_SUMMARY"
             cat "et-$scenario-results.json" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Restore PostgreSQL and staging from a backup behind Kafka, reconcile and resume
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          python3 -m benchmarks.restore_drill --isolated-dev | tee restore-drill-results.json
+          echo '### Database and staging restore drill' >> "$GITHUB_STEP_SUMMARY"
+          cat restore-drill-results.json >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import json; r = json.load(open('restore-drill-results.json')); print('::notice title=Restore drill::' + '; '.join(f'{k}={r[k]}' for k in ('backup_seconds', 'restore_and_fence_seconds', 'restore_to_redelivered_seconds', 'kafka_records_beyond_backup', 'kafka_amounts')))"
       - name: Publish throughput annotations
+        if: ${{ !cancelled() }}
         run: |
           python3 - <<'PY'
           import json
